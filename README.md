@@ -16,7 +16,7 @@ cargo build --release -p hearth
 gradle -p helper installDist
 ```
 
-On Linux, install `pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev` and an
+On Linux, install `pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev` and an
 OpenGL driver. An unlocked Secret Service keychain (GNOME Keyring or equivalent)
 is required for account storage. macOS uses Keychain; Windows uses Credential
 Manager. Windows x64 builds statically link the CRT.

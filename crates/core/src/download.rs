@@ -33,6 +33,9 @@ impl Downloader {
     }
     pub fn get(&self, url: &str, path: &Path, hash: &str) -> Result<()> {
         official(url)?;
+        self.get_verified(url, path, hash)
+    }
+    fn get_verified(&self, url: &str, path: &Path, hash: &str) -> Result<()> {
         // Old Maven descriptors omit checksums; use the official Maven sidecar,
         // persisting only that non-secret checksum for later offline verification.
         let sidecar = path.with_extension("jar.sha1");
@@ -214,5 +217,85 @@ mod tests {
         assert!(official("https://evil.test/a").is_err());
         assert!(official("http://libraries.minecraft.net/a").is_err());
         assert!(official("https://libraries.minecraft.net/a").is_ok());
+    }
+    fn response(
+        body: &'static str,
+        status: &'static str,
+        headers: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/artifact", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut one = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut one).unwrap();
+                request.push(one[0]);
+            }
+            write!(socket,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",body.len()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, worker)
+    }
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hearth-download-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+    #[test]
+    fn resume_and_offline_cache() {
+        let root = temp("resume");
+        let file = root.join("client.jar");
+        std::fs::write(file.with_extension("part"), b"ab").unwrap();
+        let (url, worker) = response("c", "206 Partial Content", "Content-Range: bytes 2-2/3\r\n");
+        let d = Downloader::new().unwrap();
+        let hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+        d.get_verified(&url, &file, hash).unwrap();
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("range: bytes=2-")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"abc");
+        // The server is gone. A verified cached file must not contact it again.
+        d.get_verified(&url, &file, hash).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn server_ignoring_range_restarts_safely() {
+        let root = temp("restart");
+        let file = root.join("client.jar");
+        std::fs::write(file.with_extension("part"), b"ab").unwrap();
+        let (url, worker) = response("abc", "200 OK", "");
+        Downloader::new()
+            .unwrap()
+            .get_verified(&url, &file, "a9993e364706816aba3e25717850c26c9cd0d89d")
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"abc");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn corrupt_download_is_not_committed() {
+        let root = temp("corrupt");
+        let file = root.join("client.jar");
+        let (url, worker) = response("corrupt", "200 OK", "");
+        assert!(
+            Downloader::new()
+                .unwrap()
+                .get_verified(&url, &file, "a9993e364706816aba3e25717850c26c9cd0d89d")
+                .is_err()
+        );
+        worker.join().unwrap();
+        assert!(!file.exists());
+        assert!(!file.with_extension("part").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
