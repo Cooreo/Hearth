@@ -26,6 +26,18 @@ enum Message {
     Done,
     Instance(Instance),
     Deleted(String),
+    /// The result of reading Prism's account list.
+    Prism(Result<(PathBuf, hearth_auth::PrismAccounts), String>),
+    /// A failure to show next to the action that caused it.
+    Failure(String),
+    /// Offer to delete a token file that was imported successfully.
+    OfferDelete(PathBuf),
+}
+/// What an authentication worker was asked to do.
+enum AuthAction {
+    Hearth,
+    Prism(hearth_auth::PrismAccount),
+    TokenFile(PathBuf),
 }
 struct Hearth {
     root: PathBuf,
@@ -48,9 +60,13 @@ struct Hearth {
     first: bool,
     trace: bool,
     smoke: bool,
-    import: String,
+    token_file: String,
+    archive: String,
     notice: String,
     delete_candidate: Option<Instance>,
+    status_error: bool,
+    prism: Option<(PathBuf, hearth_auth::PrismAccounts)>,
+    delete_offer: Option<PathBuf>,
 }
 fn send(tx: &mpsc::Sender<Message>, ctx: &egui::Context, m: Message) {
     let _ = tx.send(m);
@@ -90,9 +106,13 @@ impl Hearth {
             first: true,
             trace,
             smoke: std::env::args().any(|a| a == "--smoke-test"),
-            import: String::new(),
+            token_file: String::new(),
+            archive: String::new(),
             notice: String::new(),
             delete_candidate: None,
+            status_error: false,
+            prism: None,
+            delete_offer: None,
         }
     }
     fn background(
@@ -127,44 +147,40 @@ impl Hearth {
             .iter()
             .find(|i| i.id == self.settings.selected)
     }
-    fn auth(&mut self, force_prism: bool, ctx: &egui::Context) {
+    /// The client ID and helper paths every sign-in, import and renewal uses.
+    fn env(&self) -> hearth_auth::SignInEnv {
+        let client = std::env::var("MSA_CLIENT_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.settings.client_id.clone());
+        hearth_auth::SignInEnv::new(
+            &self.settings.helper_java,
+            &self.settings.helper_jar,
+            &client,
+            &self.root,
+        )
+    }
+    fn auth(&mut self, action: AuthAction, ctx: &egui::Context) {
         if self.busy {
             return;
         }
         self.busy = true;
-        self.status = "Connecting your account…".into();
-        let mode = self.settings.auth_mode.clone();
-        let root = self.root.clone();
-        let configured = self.settings.client_id.clone();
-        let java = self.settings.helper_java.clone();
-        let import = self.import.clone();
+        self.status_error = false;
+        self.status = match &action {
+            AuthAction::Hearth => "Connecting your account…".into(),
+            AuthAction::Prism(a) => format!("Importing {} from Prism…", a.name),
+            AuthAction::TokenFile(_) => "Checking the token file…".into(),
+        };
+        let env = self.env();
         self.background(
             move |tx, ctx| {
-                let result = (|| -> anyhow::Result<()> {
-                    let session = if !import.trim().is_empty() {
-                        hearth_auth::prism_token(std::path::Path::new(&import))?
-                    } else if force_prism || mode == "prism" {
-                        hearth_auth::prism()?
-                    } else {
-                        let prism = if mode == "auto" {
-                            hearth_auth::prism().ok()
-                        } else {
-                            None
-                        };
-                        if let Some(s) = prism {
-                            s
-                        } else {
-                            let client = std::env::var("MSA_CLIENT_ID").unwrap_or(configured);
-                            let jar = hearth_auth::helper_jar(&root);
-                            let java = if java.is_empty() {
-                                PathBuf::from("java")
-                            } else {
-                                PathBuf::from(java)
-                            };
-                            hearth_auth::helper(
-                                &java,
-                                &jar,
-                                serde_json::json!({"command":"login","client_id":client}),
+                let result = (|| -> anyhow::Result<(Option<String>, Option<PathBuf>)> {
+                    let (session, notice, file) = match action {
+                        AuthAction::Hearth => {
+                            let command = env.helper.clone()?;
+                            let session = hearth_auth::helper(
+                                &command,
+                                serde_json::json!({"command":"login","client_id":env.client_id}),
                                 Duration::from_secs(360),
                                 |e| match e {
                                     hearth_auth::Event::DeviceCode {
@@ -182,20 +198,58 @@ impl Hearth {
                                     ),
                                     _ => {}
                                 },
-                            )?
+                            )?;
+                            (session, None, None)
+                        }
+                        AuthAction::Prism(account) => {
+                            let imported = hearth_auth::import_prism_account(&account, &env)?;
+                            (imported.session, imported.notice, None)
+                        }
+                        AuthAction::TokenFile(path) => {
+                            let imported = hearth_auth::import_token_file(&path, &env)?;
+                            (imported.session, imported.notice, Some(path))
                         }
                     };
                     hearth_auth::save(session)?;
                     send(&tx, &ctx, Message::Accounts(hearth_auth::load()?));
-                    Ok(())
+                    Ok((notice, file))
                 })();
+                match result {
+                    Ok((notice, file)) => {
+                        let text = match notice {
+                            Some(n) => {
+                                format!("Account connected and secured in your OS keychain. {n}")
+                            }
+                            None => "Account connected and secured in your OS keychain.".into(),
+                        };
+                        send(&tx, &ctx, Message::Status(text));
+                        if let Some(path) = file {
+                            send(&tx, &ctx, Message::OfferDelete(path));
+                        }
+                    }
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    /// Reads Prism's account list so the user can pick which account to import.
+    fn load_prism(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status_error = false;
+        self.status = "Looking for Prism accounts…".into();
+        let root = self.root.clone();
+        let configured = self.settings.prism_dir.clone();
+        self.background(
+            move |tx, ctx| {
                 send(
                     &tx,
                     &ctx,
-                    Message::Status(match result {
-                        Ok(()) => "Account connected and secured in your OS keychain.".into(),
-                        Err(e) => format!("{e:#}"),
-                    }),
+                    Message::Prism(hearth_auth::prism_accounts(&configured, &root)),
                 );
                 send(&tx, &ctx, Message::Done);
             },
@@ -231,26 +285,14 @@ impl Hearth {
         };
         let root = self.root.clone();
         let java = self.settings.java.clone();
-        let helper_java = self.settings.helper_java.clone();
-        let client = self.settings.client_id.clone();
+        let env = self.env();
         self.busy = true;
         self.progress = 0.;
         self.status = "Preparing your world…".into();
         self.background(
             move |tx, ctx| {
                 let result = (|| -> anyhow::Result<()> {
-                    let client = std::env::var("MSA_CLIENT_ID").unwrap_or(client);
-                    let auth_java = if helper_java.is_empty() {
-                        PathBuf::from("java")
-                    } else {
-                        PathBuf::from(&helper_java)
-                    };
-                    let session = match hearth_auth::refresh(
-                        &session,
-                        &auth_java,
-                        &hearth_auth::helper_jar(&root),
-                        &client,
-                    ) {
+                    let session = match hearth_auth::refresh(&session, &env) {
                         Ok(s) => {
                             hearth_auth::save(s.clone())?;
                             s
@@ -259,10 +301,9 @@ impl Hearth {
                             send(
                                 &tx,
                                 &ctx,
-                                Message::Status(
-                                    "Refresh unavailable. Using your unexpired, verified session."
-                                        .into(),
-                                ),
+                                Message::Status(format!(
+                                    "Could not renew your session: {e} Using your unexpired, verified session for this launch."
+                                )),
                             );
                             session
                         }
@@ -324,7 +365,7 @@ impl Hearth {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    send(&tx, &ctx, Message::Status(format!("{e:#}")));
+                    send(&tx, &ctx, Message::Failure(format!("{e:#}")));
                 }
                 send(&tx, &ctx, Message::Done);
             },
@@ -538,7 +579,8 @@ impl Hearth {
                 } else {
                     "Account Expired"
                 });
-                if ui.small_button("Remove").clicked() {
+                ui.label(RichText::new(a.source_label()).color(MUTED).size(12.));
+                if ui.small_button("Sign out").clicked() {
                     remove = Some(a.uuid.clone());
                 }
             });
@@ -548,8 +590,18 @@ impl Hearth {
                 move |tx, ctx| {
                     let r = hearth_auth::remove(&uuid).and_then(|_| hearth_auth::load());
                     match r {
-                        Ok(a) => send(&tx, &ctx, Message::Accounts(a)),
-                        Err(e) => send(&tx, &ctx, Message::Status(e.to_string())),
+                        Ok(a) => {
+                            send(&tx, &ctx, Message::Accounts(a));
+                            send(
+                                &tx,
+                                &ctx,
+                                Message::Status(
+                                    "Signed out. The account was removed from your OS keychain."
+                                        .into(),
+                                ),
+                            );
+                        }
+                        Err(e) => send(&tx, &ctx, Message::Failure(e.to_string())),
                     }
                 },
                 ctx,
@@ -561,30 +613,72 @@ impl Hearth {
                 .add_enabled(!self.busy, egui::Button::new("Sign-in via Hearth"))
                 .clicked()
             {
-                self.settings.auth_mode = "hearth".into();
-                self.persist();
-                self.auth(false, ctx);
+                self.auth(AuthAction::Hearth, ctx);
             }
             if ui
                 .add_enabled(!self.busy, egui::Button::new("Import from Prism"))
                 .clicked()
             {
-                self.auth(true, ctx);
+                self.load_prism(ctx);
             }
         });
         ui.add_space(10.);
-        ui.label(RichText::new("Standalone sign-in needs your personal MSA Client ID and auth-helper.jar. Configure them in Settings; setup instructions are in README.md.").color(MUTED));
+        ui.label(
+            RichText::new(
+                "Standalone sign-in needs your personal MSA Client ID, the sign-in helper and Java 17+. Configure them in Settings > Sign-in.",
+            )
+            .color(MUTED),
+        );
+        if let Some((path, list)) = self.prism.clone() {
+            ui.add_space(14.);
+            ui.label(RichText::new(format!("Prism accounts in {}", path.display())).color(MUTED));
+            for account in &list.accounts {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&account.name).strong());
+                    if account.active {
+                        ui.label(RichText::new("active in Prism").color(MUTED).size(12.));
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Import"))
+                        .clicked()
+                    {
+                        self.auth(AuthAction::Prism(account.clone()), ctx);
+                    }
+                });
+            }
+            if ui.button("Close the Prism list").clicked() {
+                self.prism = None;
+            }
+        }
         ui.add_space(18.);
         ui.label("Temporary token file import");
-        ui.text_edit_singleline(&mut self.import);
+        ui.label(
+            RichText::new(
+                "Full path to a JSON file with a Minecraft access token (or a Prism accounts.json with one Microsoft account). The file is only read.",
+            )
+            .color(MUTED)
+            .size(12.),
+        );
+        ui.text_edit_singleline(&mut self.token_file);
         if ui
             .add_enabled(
-                !self.busy && !self.import.is_empty(),
+                !self.busy && !self.token_file.trim().is_empty(),
                 egui::Button::new("Validate and import token file"),
             )
             .clicked()
         {
-            self.auth(true, ctx);
+            self.auth(
+                AuthAction::TokenFile(PathBuf::from(self.token_file.trim())),
+                ctx,
+            );
+        }
+        if !self.status.is_empty() {
+            ui.add_space(12.);
+            ui.label(RichText::new(&self.status).color(if self.status_error {
+                Color32::from_rgb(232, 134, 122)
+            } else {
+                MUTED
+            }));
         }
         if let Some((url, code)) = &self.device {
             ui.add_space(20.);
@@ -629,7 +723,7 @@ impl Hearth {
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    send(&tx, &ctx, Message::Status(e.to_string()));
+                    send(&tx, &ctx, Message::Failure(e.to_string()));
                 }
                 send(&tx, &ctx, Message::Done);
             },
@@ -653,18 +747,19 @@ impl Hearth {
                     if ui.add(egui::Button::new("   ").fill(Color32::from_rgb(c[0],c[1],c[2]))).clicked(){self.settings.accent=c;changed=true;}
                 }
             });
-            ui.add_space(12.);ui.heading("Authentication");
-            egui::ComboBox::from_label("Preferred mode").selected_text(&self.settings.auth_mode).show_ui(ui,|ui| {
-                for m in ["auto","prism","hearth"] {changed |= ui.selectable_value(&mut self.settings.auth_mode,m.into(),m).changed();}
-            });
-            ui.label("Personal MSA Client ID (or set MSA_CLIENT_ID)");
+            ui.add_space(12.);ui.heading("Sign-in");
+            ui.label("Personal MSA Client ID (or set the MSA_CLIENT_ID environment variable)");
             changed |= ui.text_edit_singleline(&mut self.settings.client_id).changed();
+            ui.label("Sign-in helper jar (empty uses the installed or bundled auth-helper.jar)");
+            changed |= ui.text_edit_singleline(&mut self.settings.helper_jar).changed();
+            ui.label("Sign-in helper Java 17+ executable (empty uses java from PATH)");
+            changed |= ui.text_edit_singleline(&mut self.settings.helper_java).changed();
+            ui.add_space(12.);ui.heading("Prism import");
+            ui.label("Prism data folder (empty uses Prism's default folder)");
+            changed |= ui.text_edit_singleline(&mut self.settings.prism_dir).changed();
             ui.add_space(12.);ui.heading("Java");
             ui.label("Optional full path to Java. Must match the game's Java requirement.");
             changed |= ui.text_edit_singleline(&mut self.settings.java).changed();
-            ui.label("Sign-in helper Java 17+ executable (empty uses java on PATH)");
-            changed |= ui.text_edit_singleline(&mut self.settings.helper_java).changed();
-            ui.label(format!("Helper location: {}",self.root.join("auth-helper.jar").display()));
             ui.add_space(12.);ui.heading("Current instance");
             if let Some(i)=self.settings.instances.iter_mut().find(|i|i.id==self.settings.selected) {
                 changed |= ui.text_edit_singleline(&mut i.name).changed();
@@ -674,9 +769,9 @@ impl Hearth {
             }
             ui.add_space(16.);ui.heading("Import a Hearth instance");
             ui.label("Full path to a .hearth.zip archive. Only import archives you trust: JVM arguments and mods can execute code.");
-            ui.text_edit_singleline(&mut self.import);
-            if ui.add_enabled(!self.busy && !self.import.is_empty(),egui::Button::new("Import instance")).clicked() {
-                let root=self.root.clone();let file=PathBuf::from(&self.import);self.busy=true;
+            ui.text_edit_singleline(&mut self.archive);
+            if ui.add_enabled(!self.busy && !self.archive.trim().is_empty(),egui::Button::new("Import instance")).clicked() {
+                let root=self.root.clone();let file=PathBuf::from(self.archive.trim());self.busy=true;
                 self.background(move|tx,ctx| {
                     match hearth_core::instance::import(&root,&file,&format!("import-{}",hearth_auth::now())) {
                         Ok(i)=>send(&tx,&ctx,Message::Instance(i)),Err(e)=>send(&tx,&ctx,Message::Status(e.to_string()))
@@ -728,7 +823,29 @@ impl eframe::App for Hearth {
                     }
                     self.account = self.account.min(self.accounts.len().saturating_sub(1));
                 }
-                Message::Status(s) => self.status = s,
+                Message::Status(s) => {
+                    self.status = s;
+                    self.status_error = false;
+                }
+                Message::Failure(s) => {
+                    self.status = s;
+                    self.status_error = true;
+                }
+                Message::Prism(result) => match result {
+                    Ok(found) => {
+                        self.status = format!(
+                            "Found {} Microsoft account(s) in Prism. Choose which to import.",
+                            found.1.accounts.len()
+                        );
+                        self.prism = Some(found);
+                    }
+                    Err(e) => {
+                        self.prism = None;
+                        self.status = e;
+                        self.status_error = true;
+                    }
+                },
+                Message::OfferDelete(path) => self.delete_offer = Some(path),
                 Message::Progress(n, total) => {
                     self.progress = n as f32 / total.max(1) as f32;
                     self.status = format!("Preparing files · {n} / {total}");
@@ -923,6 +1040,43 @@ impl eframe::App for Hearth {
                 });
             });
         }
+        if let Some(path) = self.delete_offer.clone() {
+            egui::Window::new("Token file imported")
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "{} was imported and is no longer needed. Delete the file from disk?",
+                        path.display()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep the file").clicked() {
+                            self.delete_offer = None;
+                        }
+                        if ui.button("Delete the file").clicked() {
+                            self.delete_offer = None;
+                            self.background(
+                                move |tx, ctx| match std::fs::remove_file(&path) {
+                                    Ok(()) => send(
+                                        &tx,
+                                        &ctx,
+                                        Message::Status(format!("Deleted {}.", path.display())),
+                                    ),
+                                    Err(_) => send(
+                                        &tx,
+                                        &ctx,
+                                        Message::Failure(format!(
+                                            "{} could not be deleted. Delete it yourself if you no longer need it.",
+                                            path.display()
+                                        )),
+                                    ),
+                                },
+                                ctx,
+                            );
+                        }
+                    });
+                });
+        }
         if !self.notice.is_empty() {
             egui::Window::new("Notice").show(ctx, |ui| {
                 ui.label(&self.notice);
@@ -946,7 +1100,6 @@ impl eframe::App for Hearth {
             }
             // Runs only after the first frame has been built. No runtime, scans or keychain on startup.
             let root = self.root.clone();
-            let mode = self.settings.auth_mode.clone();
             self.background(
                 move |tx, ctx| {
                     match hearth_auth::load() {
@@ -964,15 +1117,6 @@ impl eframe::App for Hearth {
                         match hearth_core::install::manifest(&d, &root) {
                             Ok(m) => send(&tx, &ctx, Message::Manifest(m)),
                             Err(e) => send(&tx, &ctx, Message::Status(e.to_string())),
-                        }
-                    }
-                    if mode == "auto" {
-                        if let Ok(s) = hearth_auth::prism() {
-                            if hearth_auth::save(s).is_ok() {
-                                if let Ok(a) = hearth_auth::load() {
-                                    send(&tx, &ctx, Message::Accounts(a));
-                                }
-                            }
                         }
                     }
                 },

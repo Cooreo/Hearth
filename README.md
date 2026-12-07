@@ -38,34 +38,56 @@ directory under **Settings**. Copy **the contents** of `helper/build/bundle/` th
 The helper intentionally uses ordinary dependency jars instead of shading the
 LGPL library. It can be rebuilt/replaced independently. CI uploads the native
 portable platform bundles as well as a separate helper artifact.
-A helper in the per-user data directory overrides the bundled one.
+Hearth looks for `auth-helper.jar` in this order: the path set in **Settings >
+Sign-in**, the per-user data directory, the folder next to the executable
+(portable bundle and installed build), and in a development build the Gradle
+output under `helper/build/`.
 
 ## Sign in
 
 A Microsoft account that owns **Minecraft: Java Edition** is mandatory. There is
 no demo, cracked, arbitrary-name, or ownership-bypass login.
 
-### Prism convenience import
+### Import from Prism
 
-Auto mode looks for `profiles/<profile>/auth_token.json` under:
+**Accounts > Import from Prism** reads Prism Launcher's own account list,
+`accounts.json` (format version 3) in Prism's data folder:
 
-* Windows: `%APPDATA%\prism-launcher`
-* Linux: `$XDG_DATA_HOME/PrismLauncher` (default `~/.local/share/PrismLauncher`)
+* Windows: `%APPDATA%\PrismLauncher` (Scoop: `%USERPROFILE%\scoop\persist\prismlauncher`)
+* Linux: `$XDG_DATA_HOME/PrismLauncher` (default `~/.local/share/PrismLauncher`;
+  Flatpak: `~/.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher`)
 * macOS: `~/Library/Application Support/PrismLauncher`
 
-Compatible token files need `accessToken`, `refreshToken`, `tokenType` (`Bearer`),
-and `expiresAt` (Unix seconds or milliseconds). An access token is only imported
-if Minecraft Services accepts it for both profile and Java ownership. **A
-Microsoft OAuth token is not a Minecraft access token.** Unsupported or expired
-imports fall back to standalone sign-in; no Microsoft/Xbox exchange is
-implemented in Rust.
+If Prism keeps its data somewhere else, set the folder in **Settings > Prism
+import**. Hearth lists the Microsoft accounts it finds and imports the one you
+choose. The file is only read.
 
-Actual Prism installations commonly use **`accounts.json`, not the profile token
-layout above**. Hearth deliberately does not guess at that different, sensitive
-format or pretend these files are interchangeable. Use standalone sign-in if no
-compatible token file exists. The Accounts page also accepts an explicit compatible
-file path. Imported tokens can be used until their declared expiry; refresh those
-in Prism, or reconnect through Hearth to get a refreshable library session.
+The import takes the cheapest route that produces a session Hearth can trust:
+
+1. An unexpired Minecraft access token is checked against Minecraft Services
+   (profile and Java ownership) and used as is.
+2. If that token is missing, expired or rejected, Hearth renews the session
+   through the sign-in helper with the Microsoft refresh token. This needs
+   Java 17+, the helper, and the **same** MSA Client ID the token was issued to.
+
+A refresh token is bound to the application that obtained it. If Prism's
+`msa-client-id` differs from the Client ID in Settings, Hearth says so: it
+imports a still-valid token but warns that it cannot renew it, and it refuses
+to renew an expired one ("This session was created with another client ID. Use
+Sign in via Hearth instead."). Nothing is saved if any step fails.
+
+### Token file import
+
+**Accounts > Temporary token file import** reads a JSON file you choose. It
+accepts a Prism `accounts.json` with exactly one Microsoft account, a single
+Prism account object, a MinecraftAuth session, or a flat object with a
+Minecraft access token (`access_token`, `accessToken`, `minecraft_access_token`
+or `token`, with optional `expires_at`, `refresh_token` and `client_id`).
+**A Microsoft OAuth token is not a Minecraft access token**; the file is
+rejected if Minecraft Services does not accept the token for both profile and
+Java ownership, or if Hearth cannot renew it. The file is only read. After a
+successful import Hearth offers to delete it and never deletes without your
+confirmation.
 
 ### Standalone personal MSA client
 
@@ -78,10 +100,11 @@ in Prism, or reconnect through Hearth to get a refreshable library session.
    organizational and personal accounts). Minecraft/Xbox API access for a custom
    application may require Microsoft's approval. Creating a client ID alone does
    **not** guarantee Minecraft API access.
-3. Put the application/client ID in **Settings → Personal MSA Client ID**, or set
+3. Put the application/client ID in **Settings > Sign-in > MSA Client ID**, or set
    `MSA_CLIENT_ID` in the environment before starting Hearth. Environment wins.
 4. Install the helper bundle as above; ensure `java` is on PATH. The helper requires
-   Java 17+ (its executable can be set separately in Settings), independently of the Java runtime selected for an old game version.
+   Java 17+ (its executable can be set separately in **Settings > Sign-in**),
+   independently of the Java runtime selected for an old game version.
 5. Click **Sign-in via Hearth**, open the displayed Microsoft URL, and enter the code.
 
 Hearth always passes the client ID explicitly. It never borrows a launcher client
@@ -90,9 +113,10 @@ library's `MICROSOFT_ONLINE_COMMON` environment. A 403 is terminal, not a retry 
 check application approval/configuration or switch modes.
 
 The serialized library session and game tokens live **only in your OS keychain**.
-Settings contain no credentials. Removing an account removes it from Hearth's
+Settings contain no credentials. Signing out removes the account from Hearth's
 keychain account collection, not from your Microsoft account. Imported source
-files are not rewritten or deleted by Hearth.
+files are never rewritten; a token file is deleted only if you confirm the
+offer that follows a successful import.
 
 ### Offline behavior
 
@@ -118,8 +142,9 @@ fails with an actionable download error rather than launching an incomplete game
   version manifest. Clicking a version assigns it to the selected instance.
 * **Accounts:** connect multiple accounts and choose which to launch with.
 * **Console:** bounded, in-memory game stdout/stderr with access-token redaction.
-* **Settings:** instance name, RAM, one JVM argument per line, Java override,
-  authentication preference, accent, reduced motion, archive import and confirmed deletion.
+* **Settings:** instance name, RAM, one JVM argument per line, game Java override,
+  sign-in client ID and helper paths, Prism data folder, accent, reduced motion,
+  and archive import.
 
 Only import trusted instance archives: mods and JVM arguments can execute code.
 Extraction rejects traversal and symlinks; instance imports have a 16 GB expanded
@@ -150,7 +175,8 @@ are included. The block landscape is original procedural vector art.
 This is a first native implementation, not completion of the entire three-milestone
 roadmap. Implemented: official vanilla metadata/install/launch paths, isolated
 instances with clone/import/export, OS-keychain accounts, helper login/refresh,
-Prism-compatible imports, search/filter, themes, console, and CI.
+Prism `accounts.json` import, token file import, search/filter, themes, console,
+and CI.
 
 **Not implemented:** Fabric/Quilt/NeoForge/Forge installers, Modrinth browser,
 `.mrpack`, dependency updates, instance icons, 3D skins/capes, screenshot
@@ -168,6 +194,7 @@ One JSON request per stdin line, one event per stdout line. Every command requir
 
 ```json
 {"command":"login","client_id":"YOUR-PERSONAL-CLIENT-ID"}
+{"command":"import","client_id":"YOUR-PERSONAL-CLIENT-ID","refresh_token":"..."}
 {"command":"refresh","client_id":"YOUR-PERSONAL-CLIENT-ID","session":{}}
 {"command":"profile","client_id":"YOUR-PERSONAL-CLIENT-ID","session":{}}
 ```
@@ -175,8 +202,13 @@ One JSON request per stdin line, one event per stdout line. Every command requir
 The last two examples require a real serialized library session instead of `{}`.
 Events: `device_code`, `progress`, `session`, `profile`, `error`. Session events
 contain the full MinecraftAuth serialization plus launch metadata. Never capture
-real session output in logs or commit it. Errors are sanitized, stderr is discarded
-by Rust, requests time out, and early helper termination is handled gracefully.
+real session output in logs or commit it. An `error` event carries a stable
+`code` (`msa_invalid_client`, `msa_invalid_grant`, `not_owned`, `timeout`,
+`network`, `invalid_request`, ...) so the launcher can explain the failure
+without guessing; no credential value is ever written to an event. The helper
+is started with an explicit working directory (Hearth's data folder), stderr is
+discarded by Rust, requests time out, and early helper termination is handled
+gracefully.
 
 ## License
 

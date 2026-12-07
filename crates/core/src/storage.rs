@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     pub selected: String,
     pub instances: Vec<Instance>,
-    pub auth_mode: String,
     pub client_id: String,
     pub java: String,
     pub helper_java: String,
+    /// Explicit path to auth-helper.jar; empty means the installed or bundled one.
+    pub helper_jar: String,
+    /// Prism Launcher data folder; empty means Prism's default folders.
+    pub prism_dir: String,
     pub reduce_motion: bool,
     pub accent: [u8; 3],
 }
@@ -18,10 +21,11 @@ impl Default for Settings {
         Self {
             selected: "home".into(),
             instances: vec![Instance::default()],
-            auth_mode: "auto".into(),
             client_id: String::new(),
             java: String::new(),
             helper_java: String::new(),
+            helper_jar: String::new(),
+            prism_dir: String::new(),
             reduce_motion: false,
             accent: [237, 165, 89],
         }

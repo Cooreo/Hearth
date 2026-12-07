@@ -15,21 +15,35 @@ pub(crate) trait Vault {
     fn delete(&self, key: &str) -> Result<()>;
 }
 pub(crate) struct Native;
+/// Platform keychains report raw OS failures. They are logged for diagnostics
+/// and replaced with a message that says what to do; nothing reaches the UI
+/// that looks like a system error code.
+fn keychain_error(action: &str, error: keyring::Error) -> anyhow::Error {
+    tracing::warn!(error = %error, "keychain {action} failed");
+    anyhow::anyhow!(
+        "The system keychain could not {action} your accounts. Unlock the keychain (Windows: Credential Manager, macOS: Keychain) and try again."
+    )
+}
+fn entry(key: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new("dev.hearth.launcher", key).map_err(|e| keychain_error("open", e))
+}
 impl Vault for Native {
     fn get(&self, key: &str) -> Result<Option<String>> {
-        match keyring::Entry::new("dev.hearth.launcher", key)?.get_password() {
+        match entry(key)?.get_password() {
             Ok(s) => Ok(Some(s)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(keychain_error("read", e)),
         }
     }
     fn put(&self, key: &str, value: &str) -> Result<()> {
-        Ok(keyring::Entry::new("dev.hearth.launcher", key)?.set_password(value)?)
+        entry(key)?
+            .set_password(value)
+            .map_err(|e| keychain_error("save", e))
     }
     fn delete(&self, key: &str) -> Result<()> {
-        match keyring::Entry::new("dev.hearth.launcher", key)?.delete_credential() {
+        match entry(key)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(keychain_error("update", e)),
         }
     }
 }
