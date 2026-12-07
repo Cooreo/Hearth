@@ -1,0 +1,78 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub selected: String,
+    pub instances: Vec<Instance>,
+    pub auth_mode: String,
+    pub client_id: String,
+    pub java: String,
+    pub helper_java: String,
+    pub reduce_motion: bool,
+    pub accent: [u8; 3],
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            selected: "home".into(),
+            instances: vec![Instance::default()],
+            auth_mode: "auto".into(),
+            client_id: String::new(),
+            java: String::new(),
+            helper_java: String::new(),
+            reduce_motion: false,
+            accent: [237, 165, 89],
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Instance {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub ram_mb: u32,
+    pub jvm_args: Vec<String>,
+}
+impl Default for Instance {
+    fn default() -> Self {
+        Self {
+            id: "home".into(),
+            name: "My world".into(),
+            version: String::new(),
+            ram_mb: 4096,
+            jvm_args: Vec::new(),
+        }
+    }
+}
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(directories::ProjectDirs::from("dev", "Hearth", "Hearth")
+        .context("Cannot find user data directory")?
+        .data_dir()
+        .to_owned())
+}
+pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
+    let size = std::fs::metadata(p)?.len();
+    let limit = if p.file_name().is_some_and(|n| n == "settings.json") {
+        256 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    anyhow::ensure!(size <= limit, "JSON file too large");
+    let data = std::fs::read(p)?;
+    anyhow::ensure!(data.len() <= 32 * 1024 * 1024, "JSON file too large");
+    Ok(serde_json::from_slice(&data)?)
+}
+pub fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = p.with_extension("tmp");
+    std::fs::write(&temp, serde_json::to_vec(value)?)?;
+    if cfg!(windows) && p.exists() {
+        std::fs::remove_file(p)?;
+    }
+    std::fs::rename(temp, p)?;
+    Ok(())
+}
