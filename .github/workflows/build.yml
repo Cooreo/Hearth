@@ -90,7 +90,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_KIND: helper
-      - run: python3 scripts/test_helper.py helper/build/install/auth-helper
+      - run: python3 scripts/test_helper.py helper/build/install/auth-helper 2>&1 | tee diagnostics.txt
+        shell: bash
+      - if: failure()
+        run: python3 scripts/ci_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: helper-protocol
       - run: cp -r helper/licenses helper/build/bundle/ && cp THIRD_PARTY.md helper/build/bundle/
       - uses: actions/upload-artifact@v4
         with:

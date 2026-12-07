@@ -38,9 +38,10 @@ public final class AuthHelper {
         if (clientId.isEmpty() || command.isEmpty()) throw new IllegalArgumentException();
         var http = MinecraftAuth.createHttpClient("Hearth/0.1");
         var config = new MsaApplicationConfig(clientId, "XboxLive.signin offline_access", null, null, MsaEnvironment.MICROSOFT_ONLINE_COMMON);
-        progress(command);
+        // A malformed request produces exactly one error event: nothing is emitted before it is validated.
         switch (command) {
             case "login":
+                progress(command);
                 return JavaAuthManager.create(http).msaApplicationConfig(config).login(DeviceCodeMsaAuthService::new, (java.util.function.Consumer<net.raphimc.minecraftauth.msa.model.MsaDeviceCode>) code -> {
                     JsonObject e = event("device_code");
                     e.addProperty("verification_url", code.getVerificationUri());
@@ -50,12 +51,14 @@ public final class AuthHelper {
             case "import": {
                 String refreshToken = text(r, "refresh_token");
                 if (refreshToken.isEmpty()) throw new IllegalArgumentException();
+                progress(command);
                 // MinecraftAuth refreshes with this client ID; the token must have been issued to it.
                 return JavaAuthManager.create(http).msaApplicationConfig(config).login(refreshToken);
             }
             case "refresh":
             case "profile": {
                 if (!r.has("session") || !r.get("session").isJsonObject()) throw new IllegalArgumentException();
+                progress(command);
                 JsonObject session = r.getAsJsonObject("session").deepCopy();
                 // Never trust a serialized session's application config over the explicit request.
                 session.add("msaApplicationConfig", MsaApplicationConfig.toJson(config));
