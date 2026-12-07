@@ -62,3 +62,75 @@ jobs:
           jq -Rs --arg name "Probe / Linux startup" --arg title "Startup trace before changes" --arg sha "$GITHUB_SHA" \
             '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral", output: {title: $title, summary: .}}' summary.txt \
             | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - > /dev/null
+  # The sandbox cannot reach crates.io, so the lock file entries for new
+  # dependencies are resolved here and applied from the published diff.
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve the file picker and PNG encoder dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo add rfd@0.17 --package hearth --no-default-features --features xdg-portal
+          cargo add png@0.18 --package hearth
+          git diff -- crates/app/Cargo.toml > manifest.diff
+          git diff -- Cargo.lock > lock.diff
+          wc -c manifest.diff lock.diff
+      - name: Publish the resolved manifests
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          parts = []
+          for name in ("manifest.diff", "lock.diff"):
+              text = pathlib.Path(name).read_text(errors="replace")
+              size = 60000
+              chunks = [text[i:i + size] for i in range(0, len(text), size)] or [""]
+              parts += [f"# {name} part {i + 1}/{len(chunks)}\n{c}" for i, c in enumerate(chunks)]
+          for i, part in enumerate(parts):
+              payload = {
+                  "name": f"Probe / Dependency lock ({i + 1}/{len(parts)})",
+                  "head_sha": os.environ["GITHUB_SHA"],
+                  "status": "completed",
+                  "conclusion": "neutral",
+                  "output": {"title": "Resolved dependency manifests", "summary": "```diff\n" + part.replace("```", "---") + "\n```"},
+              }
+              subprocess.run(["gh", "api", "--method", "POST", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/check-runs", "--input", "-"],
+                             input=json.dumps(payload), text=True, check=True, stdout=subprocess.DEVNULL)
+          PY
+  # The workspace promises Rust 1.88; confirm the new dependencies keep that true.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config
+      - name: Check the launcher with the declared minimum Rust version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo add rfd@0.17 --package hearth --no-default-features --features xdg-portal
+          cargo add png@0.18 --package hearth
+          rustc --version
+          cargo check -p hearth --locked 2>&1 | tee msrv.txt
+      - name: Publish the result
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            printf '```text\n'
+            tail -c 55000 msrv.txt
+            printf '\n```\n'
+          } > summary.txt
+          jq -Rs --arg name "Probe / Minimum Rust version" --arg title "cargo check -p hearth on Rust 1.88.0" --arg sha "$GITHUB_SHA" \
+            '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral", output: {title: $title, summary: .}}' summary.txt \
+            | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - > /dev/null

@@ -97,7 +97,7 @@ fn uuid32(value: Option<String>) -> Option<String> {
 /// Parses one Prism account entry. Returns `None` for offline accounts and for
 /// entries without a usable Minecraft profile.
 pub fn parse_account(value: &Value) -> Option<PrismAccount> {
-    if !value.is_object() || string(value, "type")?.to_ascii_uppercase() != "MSA" {
+    if !value.is_object() || !string(value, "type")?.eq_ignore_ascii_case("MSA") {
         return None;
     }
     let profile = value.get("profile")?;
