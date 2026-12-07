@@ -97,14 +97,22 @@ impl Hearth {
         std::thread::spawn(move || work(tx, ctx));
     }
     fn persist(&self) {
-        let root = self.root.clone();
-        let s = self.settings.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = hearth_core::write_json(&root.join("settings.json"), &s) {
-                tracing::error!("Settings could not be saved: {e}");
-            }
+        static WRITER: std::sync::OnceLock<mpsc::Sender<(PathBuf, Settings)>> =
+            std::sync::OnceLock::new();
+        let writer = WRITER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(PathBuf, Settings)>();
+            std::thread::spawn(move || {
+                for (path, settings) in rx {
+                    if let Err(e) = hearth_core::write_json(&path, &settings) {
+                        tracing::error!("Settings could not be saved: {e}");
+                    }
+                }
+            });
+            tx
         });
+        let _ = writer.send((self.root.join("settings.json"), self.settings.clone()));
     }
+
     fn selected(&self) -> Option<&Instance> {
         self.settings
             .instances

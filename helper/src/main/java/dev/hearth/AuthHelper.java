@@ -31,7 +31,7 @@ public final class AuthHelper {
             // Never trust a serialized session's application config over the explicit request.
             session.add("msaApplicationConfig",MsaApplicationConfig.toJson(config));
             auth=JavaAuthManager.fromJson(http,session);
-            if(command.equals("refresh")) auth.getMsaToken().refresh();
+            if(command.equals("refresh")) {auth.getMsaToken().refresh(); auth.getMinecraftToken().refresh();}
         } else { throw new IllegalArgumentException(); }
         progress("minecraft_ownership");
         var token=auth.getMinecraftToken().getUpToDate();

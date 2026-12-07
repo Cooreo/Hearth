@@ -15,6 +15,13 @@ impl Downloader {
         Ok(Self {
             client: Client::builder()
                 .user_agent("Hearth/0.1 (personal Minecraft launcher)")
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5 || official(attempt.url().as_str()).is_err() {
+                        attempt.error("Untrusted download redirect")
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .connect_timeout(Duration::from_secs(12))
                 .timeout(Duration::from_secs(180))
                 .build()?,
@@ -26,7 +33,44 @@ impl Downloader {
     }
     pub fn get(&self, url: &str, path: &Path, hash: &str) -> Result<()> {
         official(url)?;
-        if path.is_file() && !hash.is_empty() && verify(path, hash)? {
+        // Old Maven descriptors omit checksums; use the official Maven sidecar,
+        // persisting only that non-secret checksum for later offline verification.
+        let sidecar = path.with_extension("jar.sha1");
+        let resolved;
+        let hash = if hash.is_empty() {
+            resolved = match std::fs::read_to_string(&sidecar) {
+                Ok(s)
+                    if s.trim().len() == 40 && s.trim().bytes().all(|c| c.is_ascii_hexdigit()) =>
+                {
+                    s.trim().to_owned()
+                }
+                _ => {
+                    let s = self
+                        .client
+                        .get(format!("{url}.sha1"))
+                        .send()?
+                        .error_for_status()?
+                        .text()?;
+                    let hash = s
+                        .split_whitespace()
+                        .next()
+                        .context("Missing Maven checksum")?;
+                    anyhow::ensure!(
+                        hash.len() == 40 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+                        "Invalid Maven checksum"
+                    );
+                    if let Some(p) = sidecar.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&sidecar, hash)?;
+                    hash.to_owned()
+                }
+            };
+            resolved.as_str()
+        } else {
+            hash
+        };
+        if path.is_file() && verify(path, hash)? {
             return Ok(());
         }
         if let Some(p) = path.parent() {
