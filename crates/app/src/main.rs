@@ -155,7 +155,7 @@ impl Hearth {
                             s
                         } else {
                             let client = std::env::var("MSA_CLIENT_ID").unwrap_or(configured);
-                            let jar = root.join("auth-helper.jar");
+                            let jar = hearth_auth::helper_jar(&root);
                             let java = if java.is_empty() {
                                 PathBuf::from("java")
                             } else {
@@ -210,7 +210,7 @@ impl Hearth {
             return;
         };
         let Some(session) = self.accounts.get(self.account).cloned() else {
-            self.status = "Connect an account that owns Minecraft: Java Edition first.".into();
+            self.status = "Account Expired or missing. Connect an account that owns Minecraft: Java Edition first.".into();
             self.screen = 2;
             return;
         };
@@ -248,7 +248,7 @@ impl Hearth {
                     let session = match hearth_auth::refresh(
                         &session,
                         &auth_java,
-                        &root.join("auth-helper.jar"),
+                        &hearth_auth::helper_jar(&root),
                         &client,
                     ) {
                         Ok(s) => {

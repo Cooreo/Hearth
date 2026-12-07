@@ -10,6 +10,7 @@ permissions:
   checks: write
 jobs:
   rust:
+    needs: helper
     strategy:
       fail-fast: false
       matrix:
@@ -58,12 +59,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_KIND: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: auth-helper
+          path: dist
+      - name: Assemble portable bundle
+        shell: bash
+        run: |
+          if [ -f target/release/hearth.exe ]; then cp target/release/hearth.exe dist/; else cp target/release/hearth dist/; fi
+          cp README.md LICENSE THIRD_PARTY.md dist/
       - uses: actions/upload-artifact@v4
         with:
           name: hearth-${{ runner.os }}
-          path: |
-            target/release/hearth
-            target/release/hearth.exe
+          path: dist/
   helper:
     runs-on: ubuntu-latest
     steps:
@@ -83,6 +91,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPORT_KIND: helper
       - run: python3 scripts/test_helper.py helper/build/install/auth-helper
+      - run: cp -r helper/licenses helper/build/bundle/ && cp THIRD_PARTY.md helper/build/bundle/
       - uses: actions/upload-artifact@v4
         with:
           name: auth-helper

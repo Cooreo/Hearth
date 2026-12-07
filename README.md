@@ -21,7 +21,10 @@ OpenGL driver. An unlocked Secret Service keychain (GNOME Keyring or equivalent)
 is required for account storage. macOS uses Keychain; Windows uses Credential
 Manager. Windows x64 builds statically link the CRT.
 
-Run `target/release/hearth` (`hearth.exe` on Windows). The UI shows its exact data
+CI portable bundles include the helper next to the executable; extract the entire
+archive, preserving `lib/` and `licenses/`. A Java 17+ installation is still needed
+for standalone sign-in. For a source build, run `target/release/hearth`
+(`hearth.exe` on Windows). The UI shows its exact data
 directory under **Settings**. Copy **the contents** of `helper/build/bundle/` there:
 
 ```text
@@ -34,7 +37,8 @@ directory under **Settings**. Copy **the contents** of `helper/build/bundle/` th
 
 The helper intentionally uses ordinary dependency jars instead of shading the
 LGPL library. It can be rebuilt/replaced independently. CI uploads the native
-executables and helper bundle as separate artifacts.
+portable platform bundles as well as a separate helper artifact.
+A helper in the per-user data directory overrides the bundled one.
 
 ## Sign in
 
