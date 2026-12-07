@@ -56,11 +56,11 @@ pub fn spawn(
     let native = root.join("versions").join(&v.id).join("natives");
     let mut cp = Vec::new();
     for l in &v.libraries {
-        if allowed(&l.rules) {
-            if let Some(a) = crate::install::library_artifact(l)? {
-                let path = a.path.context("Missing library path")?;
-                cp.push(crate::install::safe_join(&root.join("libraries"), &path)?);
-            }
+        if allowed(&l.rules)
+            && let Some(a) = crate::install::library_artifact(l)?
+        {
+            let path = a.path.context("Missing library path")?;
+            cp.push(crate::install::safe_join(&root.join("libraries"), &path)?);
         }
     }
     cp.push(root.join("versions").join(&v.id).join("client.jar"));
@@ -79,18 +79,17 @@ pub fn spawn(
     let legacy = assets.join("virtual").join(index);
     // Legacy map_to_resources indexes must be copied into each isolated game directory.
     let index_file = assets.join("indexes").join(format!("{index}.json"));
-    if let Ok(value) = read_json::<Value>(&index_file) {
-        if value["map_to_resources"].as_bool() == Some(true) {
-            if let Some(objects) = value["objects"].as_object() {
-                for name in objects.keys() {
-                    let src = crate::install::safe_join(&legacy, name)?;
-                    let dest = crate::install::safe_join(&game.join("resources"), name)?;
-                    if let Some(p) = dest.parent() {
-                        std::fs::create_dir_all(p)?;
-                    }
-                    std::fs::copy(src, dest)?;
-                }
+    if let Ok(value) = read_json::<Value>(&index_file)
+        && value["map_to_resources"].as_bool() == Some(true)
+        && let Some(objects) = value["objects"].as_object()
+    {
+        for name in objects.keys() {
+            let src = crate::install::safe_join(&legacy, name)?;
+            let dest = crate::install::safe_join(&game.join("resources"), name)?;
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p)?;
             }
+            std::fs::copy(src, dest)?;
         }
     }
     let mut vars = BTreeMap::new();

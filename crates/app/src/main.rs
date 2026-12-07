@@ -1,3 +1,5 @@
+// Nested UI action scopes intentionally mirror enabled state and confirmation boundaries.
+#![allow(clippy::collapsible_if)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use hearth_core::{Instance, Manifest, Settings, Version};
@@ -23,6 +25,7 @@ enum Message {
     Exited(i32),
     Done,
     Instance(Instance),
+    Deleted(String),
 }
 struct Hearth {
     root: PathBuf,
@@ -44,8 +47,10 @@ struct Hearth {
     started: Instant,
     first: bool,
     trace: bool,
+    smoke: bool,
     import: String,
     notice: String,
+    delete_candidate: Option<Instance>,
 }
 fn send(tx: &mpsc::Sender<Message>, ctx: &egui::Context, m: Message) {
     let _ = tx.send(m);
@@ -84,8 +89,10 @@ impl Hearth {
             started,
             first: true,
             trace,
+            smoke: std::env::args().any(|a| a == "--smoke-test"),
             import: String::new(),
             notice: String::new(),
+            delete_candidate: None,
         }
     }
     fn background(
@@ -463,7 +470,6 @@ impl Hearth {
         {
             self.screen = 1;
         }
-        let _ = ctx;
     }
     fn versions(&mut self, ui: &mut egui::Ui) {
         Self::header(
@@ -687,6 +693,17 @@ impl eframe::App for Hearth {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Message::Deleted(id) => {
+                    self.settings.instances.retain(|i| i.id != id);
+                    self.settings.selected = self
+                        .settings
+                        .instances
+                        .first()
+                        .map(|i| i.id.clone())
+                        .unwrap_or_default();
+                    self.persist();
+                    self.status = "Instance deleted.".into();
+                }
                 Message::Instance(i) => {
                     self.settings.selected = i.id.clone();
                     self.settings.instances.push(i);
@@ -732,6 +749,12 @@ impl eframe::App for Hearth {
                     };
                 }
             }
+        }
+        if self.smoke {
+            if self.started.elapsed() > Duration::from_secs(2) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         let accent = self.accent();
         egui::TopBottomPanel::bottom("launch_bar")
@@ -873,6 +896,22 @@ impl eframe::App for Hearth {
                 }
                 _ => self.settings_ui(ui),
             });
+        if let Some(i) = self.delete_candidate.clone() {
+            egui::Window::new("Permanently delete instance?").collapsible(false).resizable(false).show(ctx,|ui| {
+                ui.label(format!("Delete {} and ALL its worlds, screenshots and settings? This cannot be undone. Export a backup first.",i.name));
+                ui.horizontal(|ui| {
+                    if ui.button("Keep instance").clicked(){self.delete_candidate=None;}
+                    if ui.button("Delete permanently").clicked() {
+                        let root=self.root.clone();let instance=i.clone();self.busy=true;self.delete_candidate=None;
+                        self.background(move|tx,ctx| {
+                            match hearth_core::instance::delete(&root,&instance) {
+                                Ok(())=>send(&tx,&ctx,Message::Deleted(instance.id)),Err(e)=>send(&tx,&ctx,Message::Status(e.to_string()))
+                            }send(&tx,&ctx,Message::Done);
+                        },ctx);
+                    }
+                });
+            });
+        }
         if !self.notice.is_empty() {
             egui::Window::new("Notice").show(ctx, |ui| {
                 ui.label(&self.notice);
@@ -890,6 +929,9 @@ impl eframe::App for Hearth {
                     ms = self.started.elapsed().as_secs_f64() * 1000.,
                     "startup"
                 );
+            }
+            if self.smoke {
+                return;
             }
             // Runs only after the first frame has been built. No runtime, scans or keychain on startup.
             let root = self.root.clone();
@@ -966,13 +1008,15 @@ fn block(p: &egui::Painter, r: Rect, c: Color32) {
 fn landscape(p: &egui::Painter, r: Rect) {
     let p = p.with_clip_rect(r);
     let base = r.right() - 245.;
-    for layer in 0..4 {
-        let color = [
-            Color32::from_rgb(66, 90, 75),
-            Color32::from_rgb(58, 80, 64),
-            Color32::from_rgb(46, 67, 54),
-            Color32::from_rgb(35, 53, 45),
-        ][layer];
+    for (layer, color) in [
+        Color32::from_rgb(66, 90, 75),
+        Color32::from_rgb(58, 80, 64),
+        Color32::from_rgb(46, 67, 54),
+        Color32::from_rgb(35, 53, 45),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         for x in 0..18 {
             let height = (((x * 7 + layer * 11) % 13) as f32) * 5. + layer as f32 * 24.;
             let left = base + x as f32 * 24.;

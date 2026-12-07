@@ -114,7 +114,7 @@ fails with an actionable download error rather than launching an incomplete game
 * **Accounts:** connect multiple accounts and choose which to launch with.
 * **Console:** bounded, in-memory game stdout/stderr with access-token redaction.
 * **Settings:** instance name, RAM, one JVM argument per line, Java override,
-  authentication preference, accent, reduced motion and archive import.
+  authentication preference, accent, reduced motion, archive import and confirmed deletion.
 
 Only import trusted instance archives: mods and JVM arguments can execute code.
 Extraction rejects traversal and symlinks; instance imports have a 16 GB expanded
@@ -148,7 +148,7 @@ instances with clone/import/export, OS-keychain accounts, helper login/refresh,
 Prism-compatible imports, search/filter, themes, console, and CI.
 
 **Not implemented:** Fabric/Quilt/NeoForge/Forge installers, Modrinth browser,
-`.mrpack`, dependency updates, instance icons/deletion UI, 3D skins/capes, screenshot
+`.mrpack`, dependency updates, instance icons, 3D skins/capes, screenshot
 gallery, server ping/list, news, rich crash diagnosis, animated screen transitions,
 parallax and launch particles. No inactive menu entries pretend otherwise.
 A real owned-account interactive end-to-end launch and GPU/startup benchmarking

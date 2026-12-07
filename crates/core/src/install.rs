@@ -80,24 +80,24 @@ pub fn install(
             let p = a.path.context("Missing library path")?;
             jobs.push((a.url, safe_join(&root.join("libraries"), &p)?, a.sha1));
         }
-        if let (Some(n), Some(dl)) = (&lib.natives, &lib.downloads) {
-            if let Some(key) = n.get(os()) {
-                let key = key.replace(
-                    "${arch}",
-                    if cfg!(target_pointer_width = "64") {
-                        "64"
-                    } else {
-                        "32"
-                    },
-                );
-                if let Some(a) = dl.classifiers.get(&key) {
-                    let path = safe_join(
-                        &root.join("libraries"),
-                        a.path.as_deref().context("Missing native path")?,
-                    )?;
-                    jobs.push((a.url.clone(), path.clone(), a.sha1.clone()));
-                    native_files.push(path);
-                }
+        if let (Some(n), Some(dl)) = (&lib.natives, &lib.downloads)
+            && let Some(key) = n.get(os())
+        {
+            let key = key.replace(
+                "${arch}",
+                if cfg!(target_pointer_width = "64") {
+                    "64"
+                } else {
+                    "32"
+                },
+            );
+            if let Some(a) = dl.classifiers.get(&key) {
+                let path = safe_join(
+                    &root.join("libraries"),
+                    a.path.as_deref().context("Missing native path")?,
+                )?;
+                jobs.push((a.url.clone(), path.clone(), a.sha1.clone()));
+                native_files.push(path);
             }
         }
     }
