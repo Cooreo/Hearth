@@ -9,6 +9,7 @@ pub struct Settings {
     pub auth_mode: String,
     pub client_id: String,
     pub java: String,
+    pub helper_java: String,
     pub reduce_motion: bool,
     pub accent: [u8; 3],
 }
@@ -20,6 +21,7 @@ impl Default for Settings {
             auth_mode: "auto".into(),
             client_id: String::new(),
             java: String::new(),
+            helper_java: String::new(),
             reduce_motion: false,
             accent: [237, 165, 89],
         }

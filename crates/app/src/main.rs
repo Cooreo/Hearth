@@ -136,7 +136,7 @@ impl Hearth {
         let mode = self.settings.auth_mode.clone();
         let root = self.root.clone();
         let configured = self.settings.client_id.clone();
-        let java = self.settings.java.clone();
+        let java = self.settings.helper_java.clone();
         let import = self.import.clone();
         self.background(
             move |tx, ctx| {
@@ -231,6 +231,7 @@ impl Hearth {
         };
         let root = self.root.clone();
         let java = self.settings.java.clone();
+        let helper_java = self.settings.helper_java.clone();
         let client = self.settings.client_id.clone();
         self.busy = true;
         self.progress = 0.;
@@ -239,10 +240,10 @@ impl Hearth {
             move |tx, ctx| {
                 let result = (|| -> anyhow::Result<()> {
                     let client = std::env::var("MSA_CLIENT_ID").unwrap_or(client);
-                    let auth_java = if java.is_empty() {
+                    let auth_java = if helper_java.is_empty() {
                         PathBuf::from("java")
                     } else {
-                        PathBuf::from(&java)
+                        PathBuf::from(&helper_java)
                     };
                     let session = match hearth_auth::refresh(
                         &session,
@@ -254,7 +255,7 @@ impl Hearth {
                             hearth_auth::save(s.clone())?;
                             s
                         }
-                        Err(_) if session.valid() => {
+                        Err(e) if session.valid() && hearth_auth::allows_cached_session(&e) => {
                             send(
                                 &tx,
                                 &ctx,
@@ -265,7 +266,7 @@ impl Hearth {
                             );
                             session
                         }
-                        Err(_) => anyhow::bail!("Account Expired. Sign in again before playing."),
+                        Err(e) => anyhow::bail!("Account Expired or sign-in refused. {e}"),
                     };
                     let d = hearth_core::download::Downloader::new()?;
                     let version =
@@ -661,6 +662,8 @@ impl Hearth {
             ui.add_space(12.);ui.heading("Java");
             ui.label("Optional full path to Java. Must match the game's Java requirement.");
             changed |= ui.text_edit_singleline(&mut self.settings.java).changed();
+            ui.label("Sign-in helper Java 17+ executable (empty uses java on PATH)");
+            changed |= ui.text_edit_singleline(&mut self.settings.helper_java).changed();
             ui.label(format!("Helper location: {}",self.root.join("auth-helper.jar").display()));
             ui.add_space(12.);ui.heading("Current instance");
             if let Some(i)=self.settings.instances.iter_mut().find(|i|i.id==self.settings.selected) {

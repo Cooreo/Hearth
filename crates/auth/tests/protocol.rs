@@ -99,3 +99,37 @@ fn requires_client_id() {
         .contains("Client ID")
     );
 }
+#[test]
+fn offline_fallback_is_only_for_network_errors() {
+    for (network, status, expected) in [
+        (true, "null", true),
+        (false, "null", false),
+        (true, "403", false),
+        (false, "401", false),
+    ] {
+        let p = fake(&format!(
+            "echo '{{\"event\":\"error\",\"stage\":\"refresh\",\"status\":{status},\"network\":{network},\"message\":\"test\"}}'"
+        ));
+        let error = helper(&p, &p, request(), Duration::from_secs(2), |_| {})
+            .err()
+            .unwrap();
+        assert_eq!(hearth_auth::allows_cached_session(&error), expected);
+        std::fs::remove_file(p).unwrap();
+    }
+}
+#[test]
+fn large_request_to_nonreading_helper_times_out() {
+    let p = fake("exec sleep 4");
+    // This shell reads one line before the fake body, so replace it with a
+    // genuinely non-reading child to fill the stdin pipe.
+    std::fs::write(&p, "#!/bin/sh\nexec sleep 4\n").unwrap();
+    let mut r = request();
+    r["session"] = json!({"padding":"x".repeat(200_000)});
+    let start = std::time::Instant::now();
+    let error = helper(&p, &p, r, Duration::from_millis(100), |_| {})
+        .err()
+        .unwrap();
+    assert!(hearth_auth::allows_cached_session(&error));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    std::fs::remove_file(p).unwrap();
+}

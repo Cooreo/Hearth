@@ -51,11 +51,14 @@ public final class AuthHelper {
         while ((line=reader.readLine())!=null) {
             try { stage="protocol"; if(line.length()>1048576) throw new IllegalArgumentException(); request(JsonParser.parseString(line).getAsJsonObject()); }
             catch(Exception error) {JsonObject e=event("error");e.addProperty("stage",stage);
+                boolean network=false;
                 for(Throwable cause=error; cause!=null; cause=cause.getCause()) {
+                    if(cause instanceof java.io.IOException) network=true;
                     if(cause instanceof net.lenni0451.commons.httpclient.exceptions.HttpRequestException) {
-                        e.addProperty("status",((net.lenni0451.commons.httpclient.exceptions.HttpRequestException) cause).getResponse().getStatusCode()); break;
+                        e.addProperty("status",((net.lenni0451.commons.httpclient.exceptions.HttpRequestException) cause).getResponse().getStatusCode()); network=false; break;
                     }
                 }
+                e.addProperty("network",network);
                 e.addProperty("message",error instanceof IllegalArgumentException?"Malformed request or missing client_id":"Sign-in failed. Check account ownership, network, and MSA client configuration.");emit(e);}
         }
     }

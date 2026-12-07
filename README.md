@@ -77,7 +77,7 @@ in Prism, or reconnect through Hearth to get a refreshable library session.
 3. Put the application/client ID in **Settings → Personal MSA Client ID**, or set
    `MSA_CLIENT_ID` in the environment before starting Hearth. Environment wins.
 4. Install the helper bundle as above; ensure `java` is on PATH. The helper requires
-   Java 17+, independently of the Java runtime selected for an old game version.
+   Java 17+ (its executable can be set separately in Settings), independently of the Java runtime selected for an old game version.
 5. Click **Sign-in via Hearth**, open the displayed Microsoft URL, and enter the code.
 
 Hearth always passes the client ID explicitly. It never borrows a launcher client
@@ -94,7 +94,8 @@ files are not rewritten or deleted by Hearth.
 
 A previously verified, **unexpired** keychain session can use downloaded files
 without online validation. A standalone session is refreshed on launch; an
-unexpired existing token can be used when refresh is unavailable. Expired or
+unexpired existing token can be used when refresh fails with a network error or timeout.
+Server authentication/ownership refusals never enable cached-session fallback. Expired or
 missing sessions show **Account Expired** / sign-in instructions, never a made-up
 identity. Token expiry is read from the library/import, **not assumed to be 24h**.
 

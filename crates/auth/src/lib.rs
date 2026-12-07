@@ -70,6 +70,31 @@ pub fn remove(uuid: &str) -> Result<()> {
     accounts.retain(|s| s.uuid != uuid);
     store::save(&store::Native, &accounts)
 }
+#[derive(Debug)]
+struct HelperFailure {
+    status: Option<u16>,
+    network: bool,
+}
+impl std::fmt::Display for HelperFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.status == Some(403) {
+            write!(
+                f,
+                "Sign-in denied (403). Switch modes or configure an approved MSA Client ID."
+            )
+        } else if self.network {
+            write!(f, "Sign-in network unavailable or timed out")
+        } else {
+            write!(f, "Authentication failed. Sign in again or switch modes.")
+        }
+    }
+}
+impl std::error::Error for HelperFailure {}
+pub fn allows_cached_session(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HelperFailure>()
+        .is_some_and(|e| e.network && e.status.is_none())
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -97,6 +122,8 @@ pub enum Event {
         stage: String,
         #[serde(default)]
         status: Option<u16>,
+        #[serde(default)]
+        network: bool,
         message: String,
     },
 }
@@ -125,8 +152,11 @@ pub fn helper(
         )?;
     let result = (|| -> Result<Session> {
         let mut stdin = child.stdin.take().context("Helper stdin unavailable")?;
-        writeln!(stdin, "{}", request)?;
-        drop(stdin);
+        // The child may stall before reading stdin. Never let a pipe write bypass
+        // the overall request deadline; killing the child also unblocks this writer.
+        std::thread::spawn(move || {
+            let _ = writeln!(stdin, "{}", request);
+        });
         let stdout = child.stdout.take().context("Helper stdout unavailable")?;
         let (tx, rx) = mpsc::sync_channel(16);
         std::thread::spawn(move || {
@@ -155,11 +185,16 @@ pub fn helper(
         });
         let start = std::time::Instant::now();
         loop {
-            let remaining = timeout
-                .checked_sub(start.elapsed())
-                .context("Sign-in timed out")?;
+            let remaining = timeout.checked_sub(start.elapsed()).ok_or(HelperFailure {
+                status: None,
+                network: true,
+            })?;
             let event = rx.recv_timeout(remaining).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => anyhow::anyhow!("Sign-in timed out"),
+                mpsc::RecvTimeoutError::Timeout => HelperFailure {
+                    status: None,
+                    network: true,
+                }
+                .into(),
                 _ => anyhow::anyhow!("Sign-in helper exited before returning a session"),
             })??;
             match &event {
@@ -186,12 +221,14 @@ pub fn helper(
                     );
                     return Ok(s);
                 }
-                Event::Error { status, .. } => {
-                    return Err(anyhow::anyhow!(if *status == Some(403) {
-                        "Sign-in denied (403). Switch modes or configure an approved MSA Client ID."
-                    } else {
-                        "Authentication failed. Please sign in again or switch modes."
-                    }));
+                Event::Error {
+                    status, network, ..
+                } => {
+                    return Err(HelperFailure {
+                        status: *status,
+                        network: *network,
+                    }
+                    .into());
                 }
                 _ => events(event),
             }

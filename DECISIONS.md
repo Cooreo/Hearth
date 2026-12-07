@@ -53,3 +53,10 @@
   blob limits, handles Unicode, preserves the previous generation on write failure,
   and deletes obsolete secret chunks after successful replacement. No token spill
   file is used as a fallback. Tests use an in-memory fault-injecting vault.
+
+* **Refresh failure classification:** cached tokens are allowed only on network
+  unavailability/timeouts, never on server refusals (including 403), malformed
+  helper output, or ownership denial. Helper pipe writes also run under the
+  overall process deadline, so a child that never reads stdin cannot hang a worker.
+* **Two Java selections:** the optional game Java override is separate from the
+  helper's Java 17+ path, so playing Java 8 games cannot break authentication.

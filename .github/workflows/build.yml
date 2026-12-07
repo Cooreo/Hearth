@@ -26,18 +26,14 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo fmt --all -- --check
-      - run: cargo generate-lockfile
-      - run: python3 scripts/ci_lock.py
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - run: cargo test --workspace 2>&1 | tee diagnostics.txt
+      - run: cargo test --workspace --locked 2>&1 | tee diagnostics.txt
         shell: bash
       - if: failure()
         run: python3 scripts/ci_report.py
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_KIND: rust
-      - run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee diagnostics.txt
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee diagnostics.txt
         shell: bash
       - if: failure()
         run: python3 scripts/ci_report.py
@@ -55,7 +51,7 @@ jobs:
       - name: Reject mock auth in release graph
         shell: bash
         run: '! cargo tree -e features -p hearth | grep ''hearth-auth feature "mock-auth"'''
-      - run: cargo build --release -p hearth 2>&1 | tee diagnostics.txt
+      - run: cargo build --release -p hearth --locked 2>&1 | tee diagnostics.txt
         shell: bash
       - if: failure()
         run: python3 scripts/ci_report.py
