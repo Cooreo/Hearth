@@ -362,6 +362,20 @@ pub fn refresh(s: &Session, java: &Path, jar: &Path, client_id: &str) -> Result<
         Ok(s.clone())
     }
 }
+/// Prefer an explicit per-user helper override, otherwise use the portable bundle
+/// next to the native executable. Called from authentication workers only.
+pub fn helper_jar(data_dir: &Path) -> PathBuf {
+    let configured = data_dir.join("auth-helper.jar");
+    if configured.is_file() {
+        return configured;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.join("auth-helper.jar")))
+        .filter(|p| p.is_file())
+        .unwrap_or(configured)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,16 +410,3 @@ mod tests {
     }
 }
 
-/// Prefer an explicit per-user helper override, otherwise use the portable bundle
-/// next to the native executable. Called from authentication workers only.
-pub fn helper_jar(data_dir: &Path) -> PathBuf {
-    let configured = data_dir.join("auth-helper.jar");
-    if configured.is_file() {
-        return configured;
-    }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.join("auth-helper.jar")))
-        .filter(|p| p.is_file())
-        .unwrap_or(configured)
-}
