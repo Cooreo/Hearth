@@ -1,0 +1,7 @@
+/target/
+/dist/
+/helper/.gradle/
+/helper/build/
+*.log
+*.part
+.env

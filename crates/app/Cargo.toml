@@ -1,0 +1,16 @@
+[package]
+name = "hearth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+mock-auth = ["hearth-auth/mock-auth"]
+[dependencies]
+hearth-core = { path = "../core" }
+hearth-auth = { path = "../auth" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
