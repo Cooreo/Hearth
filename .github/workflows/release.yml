@@ -1,0 +1,46 @@
+name: Publish Windows installer release
+on:
+  push:
+    paths:
+      - .github/workflows/release.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download tested installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 47931552005 --repo "$GITHUB_REPOSITORY" --name Hearth-Windows-Installer --dir release-assets
+          cd release-assets
+          sha256sum --check *.sha256
+      - name: Publish development prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## Hearth 0.1.0 — development preview
+
+          Download **Hearth-Setup-0.1.0-windows-x64.exe** below and run it. The installer includes the native launcher and Java authentication helper, installs per-user without administrator rights, and offers Start menu/desktop shortcuts. Its installation and uninstallation were tested in GitHub Actions.
+
+          ### Setup requirements
+          - Windows 10/11 x64 and an OpenGL-capable graphics driver.
+          - Java 17+ and a personal MSA Client ID configured in Settings for standalone sign-in. See the repository README for instructions.
+          - A Microsoft account that owns Minecraft: Java Edition. Compatible Prism token imports are an alternative, but ordinary Prism installations are not universally supported.
+          - Game Java runtimes download automatically; this is separate from Java for the sign-in helper.
+
+          ### Important limitations
+          This is an **unsigned development preview**: Windows SmartScreen may display an unknown-publisher warning. A SHA-256 checksum is provided; it is not a code-signing certificate.
+
+          Real-account gameplay and target-hardware startup timings have not been end-to-end verified. Loader installers, Modrinth/mrpack, skins/capes, gallery, server list/news and advanced animation are not implemented. See README.md and DECISIONS.md for the full scope.
+
+          Uninstalling intentionally preserves worlds, settings and OS-keychain accounts.
+
+          Installer source: successful workflow run https://github.com/Cooreo/Hearth/actions/runs/47931552005 (packaging commit 490f36d182898f5b71a9dc3e3ae5a94991433843). This release republishes that tested installer without rebuilding it.
+          EOF
+          gh release create v0.1.0-preview.1 release-assets/*.exe release-assets/*.sha256 --repo "$GITHUB_REPOSITORY" --target 490f36d182898f5b71a9dc3e3ae5a94991433843 --title 'Hearth 0.1.0 — Windows development preview' --prerelease --notes-file release-notes.md
