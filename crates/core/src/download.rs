@@ -108,6 +108,15 @@ impl Downloader {
         jobs: &[(String, PathBuf, String)],
         progress: &(dyn Fn(usize, usize) + Sync),
     ) -> Result<()> {
+        // Several logical assets can refer to the same content hash. A single writer
+        // per destination is essential when resuming into .part files.
+        let mut destinations = std::collections::BTreeSet::new();
+        let unique: Vec<_> = jobs
+            .iter()
+            .filter(|(_, p, _)| destinations.insert(p.clone()))
+            .cloned()
+            .collect();
+        let jobs = unique.as_slice();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let done = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -122,7 +131,9 @@ impl Downloader {
                             self.get(url, path, hash)
                                 .with_context(|| format!("Download Failed: {}", path.display()))?;
                             let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                            progress(n, jobs.len());
+                            if n % 25 == 0 || n == jobs.len() {
+                                progress(n, jobs.len());
+                            }
                         }
                         Ok(())
                     })

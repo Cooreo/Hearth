@@ -29,11 +29,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_KIND: rust
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee diagnostics.txt
+        shell: bash
+      - if: failure()
+        run: python3 scripts/ci_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: clippy
       - name: Reject mock auth in release graph
         shell: bash
         run: '! cargo tree -e features -p hearth | grep ''hearth-auth feature "mock-auth"'''
-      - run: cargo build --release -p hearth
+      - run: cargo build --release -p hearth 2>&1 | tee diagnostics.txt
+        shell: bash
+      - if: failure()
+        run: python3 scripts/ci_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: release
       - uses: actions/upload-artifact@v4
         with:
           name: hearth-${{ runner.os }}

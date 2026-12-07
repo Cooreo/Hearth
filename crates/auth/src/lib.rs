@@ -330,12 +330,11 @@ mod tests {
             json!({"accessToken":"x","refreshToken":"y","tokenType":"basic","expiresAt":9999999999u64}),
         ] {
             assert!(
-                serde_json::from_value::<PrismToken>(v.clone())
+                !serde_json::from_value::<PrismToken>(v.clone())
                     .map(|t| !t.access_token.is_empty()
                         && !t.refresh_token.is_empty()
                         && t.token_type == "bearer")
                     .unwrap_or(false)
-                    == false
             );
         }
     }
