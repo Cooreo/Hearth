@@ -1,0 +1,71 @@
+name: Probe (temporary)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  checks: write
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Spawn behaviour probe
+        shell: bash
+        run: |
+          set -o pipefail
+          rustc --version | tee probe.txt
+          rustc -O scripts/probe/windows_spawn.rs -o probe.exe
+          ./probe.exe 2>&1 | tee -a probe.txt
+      - name: Build and smoke test the launcher
+        shell: pwsh
+        run: |
+          cargo build --release -p hearth --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
+          $out = Join-Path $env:RUNNER_TEMP 'hearth-smoke.out'
+          $err = Join-Path $env:RUNNER_TEMP 'hearth-smoke.err'
+          $launch = Start-Process target/release/hearth.exe -ArgumentList '--smoke-test','--trace-startup' -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          $timedOut = -not $launch.WaitForExit(120000)
+          if ($timedOut) { $launch.Kill() }
+          "smoke timed_out=$timedOut exit=$($launch.ExitCode)" | Add-Content probe.txt
+          if (Test-Path $out) { Get-Content $out | Add-Content probe.txt }
+          if (Test-Path $err) { Get-Content $err | Add-Content probe.txt }
+      - name: Publish probe output
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci_check.sh "Probe / Windows" probe.txt "Windows spawn and launch probe"
+  linux-startup:
+    runs-on: ubuntu-latest
+    steps:
+      # The "before" measurement must be the code this branch started from.
+      - uses: actions/checkout@v4
+        with:
+          ref: 3564d4d7ccdd39ae49f5a992043039eacbc5acf0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Measure first-frame submission (release build, software GL)
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            rustc --version
+            uname -srm
+            cargo build --release -p hearth --locked 2>&1 | tail -3
+          } | tee startup.txt
+          for i in $(seq 1 15); do
+            LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a target/release/hearth --smoke-test --trace-startup 2>&1 | grep -E 'first_frame_submitted|ERROR|Error' >> startup.txt || echo "run $i: no trace line" >> startup.txt
+          done
+          grep -o 'ms=[0-9.]*' startup.txt | cut -d= -f2 | sort -n | awk '{a[NR]=$1} END {printf "runs=%d min=%.1f p50=%.1f max=%.1f\n", NR, a[1], a[int((NR+1)/2)], a[NR]}' | tee -a startup.txt
+      - name: Publish startup measurement
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci_check.sh "Probe / Linux startup" startup.txt "Startup trace before changes"

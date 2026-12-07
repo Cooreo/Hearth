@@ -60,3 +60,19 @@
   overall process deadline, so a child that never reads stdin cannot hang a worker.
 * **Two Java selections:** the optional game Java override is separate from the
   helper's Java 17+ path, so playing Java 8 games cannot break authentication.
+
+* **Windows installer:** Inno Setup packages the launcher together with
+  `auth-helper.jar` and its `lib/` folder. Installation is per-user with no
+  elevation, no bundled Java downloads, no sign-in automation and no
+  code-signing claim. The workflow builds both components from the checked-out
+  commit (no pinned run IDs), then tests silent install, a real launch of the
+  installed executable and silent uninstall with no leftovers. Shortcuts carry
+  an explicit working directory so child processes never inherit an
+  uninstalled or deleted folder. Tagged versions publish the tested installer
+  and its SHA-256 checksum to the GitHub Release. Uninstall intentionally
+  retains worlds, settings and OS-keychain accounts.
+* **Helper process independence:** the sign-in helper is started with an
+  absolute Java path and an explicit working directory. Windows fails
+  `CreateProcess` with "The system cannot find the path specified. (os error 3)"
+  when the inherited working directory no longer exists, which is what an
+  extracted-and-cleaned portable bundle or a stale shortcut produces.
