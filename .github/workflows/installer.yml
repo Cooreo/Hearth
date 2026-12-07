@@ -42,7 +42,7 @@ jobs:
           Copy-Item target/release/hearth.exe dist/
           Copy-Item helper/build/bundle/auth-helper.jar dist/
           Copy-Item helper/build/bundle/lib dist/lib -Recurse
-          Copy-Item helper/build/bundle/licenses dist/licenses -Recurse
+          Copy-Item helper/licenses dist/licenses -Recurse
           Copy-Item README.md LICENSE THIRD_PARTY.md dist/
           foreach ($file in @('dist/hearth.exe','dist/auth-helper.jar','dist/lib')) {
             if (!(Test-Path $file)) { throw "Missing payload component: $file" }
