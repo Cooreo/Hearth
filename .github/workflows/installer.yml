@@ -1,0 +1,69 @@
+name: Windows installer
+on:
+  push:
+    paths:
+      - packaging/windows/**
+      - .github/workflows/installer.yml
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: 'Successful Build and test run ID containing hearth-Windows'
+        required: true
+        default: '47921320391'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch verified Windows portable bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run || '47921320391' }}
+        run: |
+          if ($env:BUILD_RUN -notmatch '^\d+$') { throw 'Invalid build run ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.conclusion -ne 'success' -or $run.path -ne '.github/workflows/build.yml') { throw 'Source must be a successful Build and test run' }
+          gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name hearth-Windows --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+          foreach ($file in @('dist/hearth.exe','dist/auth-helper.jar','dist/lib')) {
+            if (!(Test-Path $file)) { throw "Missing bundle component: $file" }
+          }
+          "Source run: $env:BUILD_RUN`nSource commit: $($run.head_sha)" | Set-Content dist/BUILD-SOURCE.txt
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          & $compiler packaging/windows/hearth.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+      - name: Test silent installation and removal
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem installer-output/*.exe | Select-Object -First 1).FullName
+          $destination = Join-Path $env:RUNNER_TEMP 'Hearth-install-test'
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$destination`"" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
+          foreach ($file in @('hearth.exe','auth-helper.jar','lib','unins000.exe')) {
+            if (!(Test-Path (Join-Path $destination $file))) { throw "Missing installed file: $file" }
+          }
+          $process = Start-Process (Join-Path $destination 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
+          if (Test-Path (Join-Path $destination 'hearth.exe')) { throw 'Uninstall left executable behind' }
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem installer-output/*.exe | ForEach-Object {
+            $hash = Get-FileHash $_.FullName -Algorithm SHA256
+            "$($hash.Hash.ToLower())  $($_.Name)" | Set-Content "$($_.FullName).sha256"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hearth-Windows-Installer
+          path: installer-output/

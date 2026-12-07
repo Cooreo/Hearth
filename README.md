@@ -184,3 +184,17 @@ Hearth's original code: MIT. MinecraftAuth 5.0.2: LGPL-3.0-or-later, source at
 <https://github.com/RaphiMC/MinecraftAuth/tree/v5.0.2>. Dependency licenses must
 accompany redistributed binaries; see `THIRD_PARTY.md`. Minecraft is a trademark
 of Mojang/Microsoft. This project is independent and unaffiliated.
+
+## Windows installer
+
+The **Windows installer** Actions workflow packages a previously successful Windows
+portable build with Inno Setup, and tests silent installation and uninstallation.
+Download `Hearth-Windows-Installer` from that workflow's artifacts, extract it, and
+run the setup executable. Installation is per-user, needs no administrator rights,
+creates a Start menu shortcut, and optionally creates a desktop shortcut.
+Uninstalling leaves your worlds, settings and OS-keychain accounts untouched.
+
+This development installer is **not code-signed**: Windows may show SmartScreen's
+unknown-publisher warning. It includes a SHA-256 checksum, not a publisher identity
+guarantee. It does not install Java or configure an MSA client ID automatically.
+Java 17+ and personal-client setup remain necessary for standalone sign-in.

@@ -60,3 +60,8 @@
   overall process deadline, so a child that never reads stdin cannot hang a worker.
 * **Two Java selections:** the optional game Java override is separate from the
   helper's Java 17+ path, so playing Java 8 games cannot break authentication.
+
+* **Windows installer:** Inno Setup on a GitHub-hosted Windows runner packages an
+  already successful portable artifact. Installation is per-user with no elevation,
+  no bundled Java downloads, no sign-in automation and no code-signing claim.
+  CI verifies silent install/uninstall; uninstall intentionally retains user data.
