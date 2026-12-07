@@ -1,5 +1,10 @@
 name: Probe (temporary)
 on:
+  # Dispatch-only workflows have no id until they run once, so this one-off probe
+  # also starts from a push that touches its own file.
+  push:
+    paths:
+      - .github/workflows/probe.yml
   workflow_dispatch:
 permissions:
   contents: read
