@@ -3,6 +3,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
+  checks: write
 jobs:
   rust:
     strategy:
@@ -19,7 +22,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo test --workspace
+      - run: cargo test --workspace 2>&1 | tee diagnostics.txt
+        shell: bash
+      - if: failure()
+        run: python3 scripts/ci_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: rust
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Reject mock auth in release graph
         shell: bash
@@ -42,7 +51,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.14.3'
-      - run: gradle -p helper installDist
+      - run: gradle -p helper installDist 2>&1 | tee diagnostics.txt
+        shell: bash
+      - if: failure()
+        run: python3 scripts/ci_report.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: helper
       - run: python3 scripts/test_helper.py helper/build/install/auth-helper
       - uses: actions/upload-artifact@v4
         with:
