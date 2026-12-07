@@ -15,7 +15,7 @@
 * **Imported refresh:** a loose four-field token export does not contain the full
   MinecraftAuth chain or a safe client configuration. It is not converted into a
   fake library session. Refresh imports in Prism or use standalone login.
-* **Storage:** keyring holds one account collection (including full session JSON);
+* **Storage:** keyring holds a versioned, chunked account collection (including full session JSON);
   settings hold only non-secret UI/instance configuration. Tokens are not logged.
 * **Client configuration:** every helper command must provide a personal-account
   public client ID. The library is explicitly configured for the common tenant;
@@ -47,3 +47,9 @@
   formatter/compiler was installed through npm-distributed Rust components;
   dependency builds run on GitHub-hosted CI. Log blob downloads are also blocked,
   so CI publishes sanitized build diagnostics through the GitHub Checks API.
+
+* **Windows credential size:** session JSON is split into <=900-byte UTF-8 chunks,
+  with a keychain-only generation index committed last. This fits native credential
+  blob limits, handles Unicode, preserves the previous generation on write failure,
+  and deletes obsolete secret chunks after successful replacement. No token spill
+  file is used as a fallback. Tests use an in-memory fault-injecting vault.

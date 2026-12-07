@@ -31,29 +31,31 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn entry() -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new("dev.hearth.launcher", "accounts")?)
-}
+mod store;
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn load() -> Result<Vec<Session>> {
-    match entry()?.get_password() {
-        Ok(s) => Ok(serde_json::from_str(&s)?),
-        Err(keyring::Error::NoEntry) => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
-    }
+    let _guard = STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain operation failed"))?;
+    store::load(&store::Native)
 }
 pub fn save(session: Session) -> Result<()> {
     anyhow::ensure!(session.valid(), "Account Expired or ownership not verified");
-    let mut accounts = load()?;
+    let _guard = STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain operation failed"))?;
+    let mut accounts = store::load(&store::Native)?;
     accounts.retain(|s| s.uuid != session.uuid);
     accounts.push(session);
-    entry()?.set_password(&serde_json::to_string(&accounts)?)?;
-    Ok(())
+    store::save(&store::Native, &accounts)
 }
 pub fn remove(uuid: &str) -> Result<()> {
-    let mut a = load()?;
-    a.retain(|s| s.uuid != uuid);
-    entry()?.set_password(&serde_json::to_string(&a)?)?;
-    Ok(())
+    let _guard = STORE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Keychain operation failed"))?;
+    let mut accounts = store::load(&store::Native)?;
+    accounts.retain(|s| s.uuid != uuid);
+    store::save(&store::Native, &accounts)
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
