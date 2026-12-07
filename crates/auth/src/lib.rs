@@ -25,6 +25,19 @@ impl Session {
         self.owned && self.expires_at > now() && !self.access_token.is_empty()
     }
 }
+/// Development-only UI fixture. The app refuses to launch a game with this source.
+#[cfg(feature = "mock-auth")]
+pub fn mock_session() -> Session {
+    Session {
+        name: "HearthDev".into(),
+        uuid: "00000000000000000000000000000000".into(),
+        access_token: "development-ui-fixture-not-a-token".into(),
+        expires_at: now() + 3600,
+        owned: true,
+        source: "mock".into(),
+        raw: json!({}),
+    }
+}
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -292,6 +305,10 @@ pub fn prism() -> Result<Session> {
     anyhow::bail!("No compatible Prism token found. Use Sign-in via Hearth.")
 }
 pub fn refresh(s: &Session, java: &Path, jar: &Path, client_id: &str) -> Result<Session> {
+    anyhow::ensure!(
+        s.source != "mock",
+        "Mock authentication is for UI development only"
+    );
     if s.source == "hearth" {
         helper(
             java,

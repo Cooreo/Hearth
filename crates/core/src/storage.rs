@@ -51,6 +51,13 @@ pub fn data_dir() -> Result<PathBuf> {
         .to_owned())
 }
 pub fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T> {
+    let size = std::fs::metadata(p)?.len();
+    let limit = if p.file_name().is_some_and(|n| n == "settings.json") {
+        256 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+    anyhow::ensure!(size <= limit, "JSON file too large");
     let data = std::fs::read(p)?;
     anyhow::ensure!(data.len() <= 32 * 1024 * 1024, "JSON file too large");
     Ok(serde_json::from_slice(&data)?)

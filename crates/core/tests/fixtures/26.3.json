@@ -1,0 +1,48 @@
+{
+  "id": "26.3",
+  "mainClass": "net.minecraft.client.main.Main",
+  "libraries": [],
+  "downloads": {
+    "client": {
+      "url": "https://piston-data.mojang.com/test/client.jar",
+      "sha1": "0000000000000000000000000000000000000000",
+      "size": 100
+    }
+  },
+  "assets": "26.3",
+  "assetIndex": {
+    "id": "26.3",
+    "url": "https://piston-meta.mojang.com/test/assets.json",
+    "sha1": "0000000000000000000000000000000000000000",
+    "size": 100
+  },
+  "javaVersion": {
+    "component": "test-component",
+    "majorVersion": 25
+  },
+  "arguments": {
+    "jvm": [
+      "-cp",
+      "${classpath}"
+    ],
+    "game": [
+      "--username",
+      "${auth_player_name}",
+      "--gameDir",
+      "${game_directory}",
+      {
+        "rules": [
+          {
+            "action": "allow",
+            "features": {
+              "is_demo_user": true
+            }
+          }
+        ],
+        "value": [
+          "--demo"
+        ]
+      }
+    ]
+  }
+}

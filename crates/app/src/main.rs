@@ -214,6 +214,10 @@ impl Hearth {
             self.screen = 2;
             return;
         };
+        if session.source == "mock" {
+            self.status="Mock authentication is for UI development only. Connect a real owned account to play.".into();
+            return;
+        }
         let Some(entry) = self
             .manifest
             .versions
@@ -395,7 +399,7 @@ impl Hearth {
                     PANEL
                 })
                 .stroke(Stroke::new(
-                    1.,
+                    1.0_f32,
                     if selected {
                         self.accent()
                     } else {
@@ -715,6 +719,10 @@ impl eframe::App for Hearth {
                 }
                 Message::Accounts(a) => {
                     self.accounts = a;
+                    #[cfg(feature = "mock-auth")]
+                    if self.accounts.is_empty() {
+                        self.accounts.push(hearth_auth::mock_session());
+                    }
                     self.account = self.account.min(self.accounts.len().saturating_sub(1));
                 }
                 Message::Status(s) => self.status = s,

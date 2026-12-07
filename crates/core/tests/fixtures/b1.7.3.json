@@ -1,0 +1,20 @@
+{
+  "id": "b1.7.3",
+  "mainClass": "net.minecraft.client.main.Main",
+  "libraries": [],
+  "downloads": {
+    "client": {
+      "url": "https://piston-data.mojang.com/test/client.jar",
+      "sha1": "0000000000000000000000000000000000000000",
+      "size": 100
+    }
+  },
+  "assets": "legacy",
+  "assetIndex": {
+    "id": "legacy",
+    "url": "https://piston-meta.mojang.com/test/assets.json",
+    "sha1": "0000000000000000000000000000000000000000",
+    "size": 100
+  },
+  "minecraftArguments": "--username ${auth_player_name} --session ${auth_session} --gameDir ${game_directory}"
+}

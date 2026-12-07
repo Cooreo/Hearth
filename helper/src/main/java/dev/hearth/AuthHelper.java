@@ -11,9 +11,10 @@ import net.raphimc.minecraftauth.msa.service.impl.DeviceCodeMsaAuthService;
 
 /** Stateless JSON-lines adapter. No credential values are printed in errors. */
 public final class AuthHelper {
+    static String stage="protocol";
     static void emit(JsonObject event) { System.out.println(event); System.out.flush(); }
     static JsonObject event(String type) { JsonObject o = new JsonObject(); o.addProperty("event", type); return o; }
-    static void progress(String stage) { JsonObject e=event("progress"); e.addProperty("stage",stage); emit(e); }
+    static void progress(String next) { stage=next; JsonObject e=event("progress"); e.addProperty("stage",stage); emit(e); }
     static void request(JsonObject r) throws Exception {
         if (!r.has("client_id") || r.get("client_id").getAsString().trim().isEmpty()) throw new IllegalArgumentException();
         String clientId=r.get("client_id").getAsString();
@@ -48,8 +49,14 @@ public final class AuthHelper {
         BufferedReader reader=new BufferedReader(new InputStreamReader(System.in,StandardCharsets.UTF_8));
         String line;
         while ((line=reader.readLine())!=null) {
-            try { if(line.length()>1048576) throw new IllegalArgumentException(); request(JsonParser.parseString(line).getAsJsonObject()); }
-            catch(Exception error) {JsonObject e=event("error");e.addProperty("stage","authentication");e.addProperty("message",error instanceof IllegalArgumentException?"Malformed request or missing client_id":"Sign-in failed. Check account ownership, network, and MSA client configuration.");emit(e);}
+            try { stage="protocol"; if(line.length()>1048576) throw new IllegalArgumentException(); request(JsonParser.parseString(line).getAsJsonObject()); }
+            catch(Exception error) {JsonObject e=event("error");e.addProperty("stage",stage);
+                for(Throwable cause=error; cause!=null; cause=cause.getCause()) {
+                    if(cause instanceof net.lenni0451.commons.httpclient.exceptions.HttpRequestException) {
+                        e.addProperty("status",((net.lenni0451.commons.httpclient.exceptions.HttpRequestException) cause).getResponse().getStatusCode()); break;
+                    }
+                }
+                e.addProperty("message",error instanceof IllegalArgumentException?"Malformed request or missing client_id":"Sign-in failed. Check account ownership, network, and MSA client configuration.");emit(e);}
         }
     }
 }
