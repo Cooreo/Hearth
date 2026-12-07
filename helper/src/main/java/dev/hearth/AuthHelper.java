@@ -23,7 +23,7 @@ public final class AuthHelper {
         JavaAuthManager auth;
         progress(command);
         if (command.equals("login")) {
-            auth=JavaAuthManager.create(http).msaApplicationConfig(config).login(DeviceCodeMsaAuthService::new, code -> {
+            auth=JavaAuthManager.create(http).msaApplicationConfig(config).login(DeviceCodeMsaAuthService::new, (java.util.function.Consumer<net.raphimc.minecraftauth.msa.model.MsaDeviceCode>) code -> {
                 JsonObject e=event("device_code"); e.addProperty("verification_url",code.getVerificationUri()); e.addProperty("user_code",code.getUserCode()); emit(e);
             });
         } else if (command.equals("refresh") || command.equals("profile")) {

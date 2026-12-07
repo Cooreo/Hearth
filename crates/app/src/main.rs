@@ -22,6 +22,7 @@ enum Message {
     Started,
     Exited(i32),
     Done,
+    Instance(Instance),
 }
 struct Hearth {
     root: PathBuf,
@@ -429,6 +430,26 @@ impl Hearth {
                 });
             ui.add_space(8.);
         }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && !self.game,
+                    egui::Button::new("Clone selected"),
+                )
+                .clicked()
+            {
+                self.instance_action("clone", ctx);
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && !self.game,
+                    egui::Button::new("Export selected"),
+                )
+                .clicked()
+            {
+                self.instance_action("export", ctx);
+            }
+        });
         ui.add_space(10.);
         ui.horizontal(|ui| {
             ui.label(
@@ -564,6 +585,46 @@ impl Hearth {
             }
         }
     }
+    fn instance_action(&mut self, action: &str, ctx: &egui::Context) {
+        let Some(i) = self.selected().cloned() else {
+            return;
+        };
+        self.busy = true;
+        let root = self.root.clone();
+        let action = action.to_owned();
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<()> {
+                    if action == "clone" {
+                        let i = hearth_core::instance::clone_instance(
+                            &root,
+                            &i,
+                            &format!("copy-{}", hearth_auth::now()),
+                        )?;
+                        send(&tx, &ctx, Message::Instance(i));
+                    } else {
+                        let file = root.join("exports").join(format!(
+                            "{}-{}.hearth.zip",
+                            i.id,
+                            hearth_auth::now()
+                        ));
+                        hearth_core::instance::export(&root, &i, &file)?;
+                        send(
+                            &tx,
+                            &ctx,
+                            Message::Status(format!("Exported to {}", file.display())),
+                        );
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    send(&tx, &ctx, Message::Status(e.to_string()));
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         Self::header(
             ui,
@@ -572,13 +633,47 @@ impl Hearth {
             "Changes are saved locally. Your worlds stay isolated.",
         );
         let mut changed = false;
-        egui::ScrollArea::vertical().show(ui,|ui|{
-  ui.heading("Appearance");changed|=ui.checkbox(&mut self.settings.reduce_motion,"Reduce motion").changed();ui.horizontal(|ui|{ui.label("Accent");for c in [[237,165,89],[125,181,154],[143,160,219],[209,146,169]]{if ui.add(egui::Button::new("   ").fill(Color32::from_rgb(c[0],c[1],c[2]))).clicked(){self.settings.accent=c;changed=true;}}});
-  ui.add_space(12.);ui.heading("Authentication");egui::ComboBox::from_label("Preferred mode").selected_text(&self.settings.auth_mode).show_ui(ui,|ui|{for m in ["auto","prism","hearth"]{changed|=ui.selectable_value(&mut self.settings.auth_mode,m.into(),m).changed();}});
-  ui.label("Personal MSA Client ID (or set MSA_CLIENT_ID)");changed|=ui.text_edit_singleline(&mut self.settings.client_id).changed();
-  ui.add_space(12.);ui.heading("Java");ui.label("Optional full path to Java executable. Must match the selected version's Java requirement.");changed|=ui.text_edit_singleline(&mut self.settings.java).changed();ui.label(format!("Helper location: {}",self.root.join("auth-helper.jar").display()));
-  ui.add_space(12.);ui.heading("Current instance");if let Some(i)=self.settings.instances.iter_mut().find(|i|i.id==self.settings.selected){changed|=ui.text_edit_singleline(&mut i.name).changed();changed|=ui.add(egui::Slider::new(&mut i.ram_mb,512..=32768).text("RAM (MB)").step_by(512.)).changed();let mut args=i.jvm_args.join("\n");ui.label("JVM arguments (one argument per line)");if ui.text_edit_multiline(&mut args).changed(){i.jvm_args=args.lines().filter(|l|!l.is_empty()).map(String::from).collect();changed=true;}}
-  ui.add_space(16.);ui.label(RichText::new(format!("Data directory: {}",self.root.display())).color(MUTED));ui.label("Hearth 0.1 · Independent software. Not affiliated with Mojang or Microsoft.");});
+        egui::ScrollArea::vertical().show(ui,|ui| {
+            ui.heading("Appearance");
+            changed |= ui.checkbox(&mut self.settings.reduce_motion,"Reduce motion").changed();
+            ui.horizontal(|ui| {
+                ui.label("Accent");
+                for c in [[237,165,89],[125,181,154],[143,160,219],[209,146,169]] {
+                    if ui.add(egui::Button::new("   ").fill(Color32::from_rgb(c[0],c[1],c[2]))).clicked(){self.settings.accent=c;changed=true;}
+                }
+            });
+            ui.add_space(12.);ui.heading("Authentication");
+            egui::ComboBox::from_label("Preferred mode").selected_text(&self.settings.auth_mode).show_ui(ui,|ui| {
+                for m in ["auto","prism","hearth"] {changed |= ui.selectable_value(&mut self.settings.auth_mode,m.into(),m).changed();}
+            });
+            ui.label("Personal MSA Client ID (or set MSA_CLIENT_ID)");
+            changed |= ui.text_edit_singleline(&mut self.settings.client_id).changed();
+            ui.add_space(12.);ui.heading("Java");
+            ui.label("Optional full path to Java. Must match the game's Java requirement.");
+            changed |= ui.text_edit_singleline(&mut self.settings.java).changed();
+            ui.label(format!("Helper location: {}",self.root.join("auth-helper.jar").display()));
+            ui.add_space(12.);ui.heading("Current instance");
+            if let Some(i)=self.settings.instances.iter_mut().find(|i|i.id==self.settings.selected) {
+                changed |= ui.text_edit_singleline(&mut i.name).changed();
+                changed |= ui.add(egui::Slider::new(&mut i.ram_mb,512..=32768).text("RAM (MB)").step_by(512.)).changed();
+                let mut args=i.jvm_args.join("\n");ui.label("JVM arguments (one per line)");
+                if ui.text_edit_multiline(&mut args).changed(){i.jvm_args=args.lines().filter(|l|!l.is_empty()).map(String::from).collect();changed=true;}
+            }
+            ui.add_space(16.);ui.heading("Import a Hearth instance");
+            ui.label("Full path to a .hearth.zip archive. Only import archives you trust: JVM arguments and mods can execute code.");
+            ui.text_edit_singleline(&mut self.import);
+            if ui.add_enabled(!self.busy && !self.import.is_empty(),egui::Button::new("Import instance")).clicked() {
+                let root=self.root.clone();let file=PathBuf::from(&self.import);self.busy=true;
+                self.background(move|tx,ctx| {
+                    match hearth_core::instance::import(&root,&file,&format!("import-{}",hearth_auth::now())) {
+                        Ok(i)=>send(&tx,&ctx,Message::Instance(i)),Err(e)=>send(&tx,&ctx,Message::Status(e.to_string()))
+                    } send(&tx,&ctx,Message::Done);
+                },ui.ctx());
+            }
+            ui.add_space(16.);
+            ui.label(RichText::new(format!("Data directory: {}",self.root.display())).color(MUTED));
+            ui.label("Hearth 0.1 · Independent software. Not affiliated with Mojang or Microsoft.");
+        });
         if changed {
             self.persist();
         }
@@ -592,6 +687,12 @@ impl eframe::App for Hearth {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Message::Instance(i) => {
+                    self.settings.selected = i.id.clone();
+                    self.settings.instances.push(i);
+                    self.persist();
+                    self.status = "Instance ready.".into();
+                }
                 Message::Manifest(m) => {
                     self.manifest = m;
                 }
