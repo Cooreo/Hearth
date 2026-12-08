@@ -1,4 +1,5 @@
 name: Probe (temporary)
+# Temporary measurements for this branch. Delete this file before merging.
 on:
   # Dispatch-only workflows have no id until they run once, so this one-off probe
   # also starts from a push that touches its own file.
@@ -12,21 +13,22 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
 jobs:
+  # Measures the code on this commit. The "before" numbers for the base commit
+  # were published by the first run of this workflow (see PROGRESS.md).
   linux-startup:
     runs-on: ubuntu-latest
     steps:
-      # The "before" measurement must be the code this branch started from.
       - uses: actions/checkout@v4
-        with:
-          ref: 3564d4d7ccdd39ae49f5a992043039eacbc5acf0
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
       - name: Measure first-frame submission (release build, software GL)
         shell: bash
         run: |
+          # The log layer colours its output, so strip ANSI sequences before parsing.
+          clean() { sed -E 's/\x1b\[[0-9;]*[mK]//g' "$1"; }
           rustc --version > startup.txt
           uname -srm >> startup.txt
           if ! cargo build --release -p hearth --locked >> startup.txt 2>&1; then
@@ -36,14 +38,14 @@ jobs:
           for i in $(seq 1 15); do
             if ! LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a target/release/hearth --smoke-test --trace-startup > run.txt 2>&1; then
               echo "run $i exited non-zero:" >> startup.txt
-              cat run.txt >> startup.txt
+              clean run.txt >> startup.txt
               continue
             fi
             if grep -q first_frame_submitted run.txt; then
-              grep first_frame_submitted run.txt >> startup.txt
+              grep first_frame_submitted run.txt | clean /dev/stdin >> startup.txt
             else
               echo "run $i produced no trace line:" >> startup.txt
-              cat run.txt >> startup.txt
+              clean run.txt >> startup.txt
             fi
           done
           grep -o 'ms=[0-9.]*' startup.txt | cut -d= -f2 | sort -n | awk '{a[NR]=$1} END {if (NR) printf "runs=%d min=%.1f p50=%.1f max=%.1f\n", NR, a[1], a[int((NR+1)/2)], a[NR]; else print "no timings"}' | tee -a startup.txt
@@ -59,66 +61,23 @@ jobs:
             tail -c 55000 startup.txt
             printf '\n```\n'
           } > summary.txt
-          jq -Rs --arg name "Probe / Linux startup" --arg title "Startup trace before changes" --arg sha "$GITHUB_SHA" \
+          jq -Rs --arg name "Probe / Linux startup (after)" --arg title "Startup trace on this commit" --arg sha "$GITHUB_SHA" \
             '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral", output: {title: $title, summary: .}}' summary.txt \
             | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - > /dev/null
-  # The sandbox cannot reach crates.io, so the lock file entries for new
-  # dependencies are resolved here and applied from the published diff.
-  lock:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Resolve the file picker and PNG encoder dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo add rfd@0.17 --package hearth --no-default-features --features xdg-portal
-          cargo add png@0.18 --package hearth
-          git diff -- crates/app/Cargo.toml > manifest.diff
-          git diff -- Cargo.lock > lock.diff
-          wc -c manifest.diff lock.diff
-      - name: Publish the resolved manifests
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess
-          parts = []
-          for name in ("manifest.diff", "lock.diff"):
-              text = pathlib.Path(name).read_text(errors="replace")
-              size = 60000
-              chunks = [text[i:i + size] for i in range(0, len(text), size)] or [""]
-              parts += [f"# {name} part {i + 1}/{len(chunks)}\n{c}" for i, c in enumerate(chunks)]
-          for i, part in enumerate(parts):
-              payload = {
-                  "name": f"Probe / Dependency lock ({i + 1}/{len(parts)})",
-                  "head_sha": os.environ["GITHUB_SHA"],
-                  "status": "completed",
-                  "conclusion": "neutral",
-                  "output": {"title": "Resolved dependency manifests", "summary": "```diff\n" + part.replace("```", "---") + "\n```"},
-              }
-              subprocess.run(["gh", "api", "--method", "POST", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/check-runs", "--input", "-"],
-                             input=json.dumps(payload), text=True, check=True, stdout=subprocess.DEVNULL)
-          PY
-  # The workspace promises Rust 1.88; confirm the new dependencies keep that true.
+  # The workspace promises Rust 1.88. The launcher now uses rfd and a new UI,
+  # so the promise is checked against the committed lock file.
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config
-      - name: Check the launcher with the declared minimum Rust version
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config
+      - name: Check the workspace with the declared minimum Rust version
         shell: bash
         run: |
           set -euo pipefail
-          cargo add rfd@0.17 --package hearth --no-default-features --features xdg-portal
-          cargo add png@0.18 --package hearth
-          rustc --version
-          cargo check -p hearth --locked 2>&1 | tee msrv.txt
+          rustc --version | tee msrv.txt
+          cargo check --workspace --all-targets --locked 2>&1 | tee -a msrv.txt
       - name: Publish the result
         if: always()
         shell: bash
@@ -131,6 +90,6 @@ jobs:
             tail -c 55000 msrv.txt
             printf '\n```\n'
           } > summary.txt
-          jq -Rs --arg name "Probe / Minimum Rust version" --arg title "cargo check -p hearth on Rust 1.88.0" --arg sha "$GITHUB_SHA" \
+          jq -Rs --arg name "Probe / Minimum Rust version" --arg title "cargo check --workspace --all-targets --locked on Rust 1.88.0" --arg sha "$GITHUB_SHA" \
             '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral", output: {title: $title, summary: .}}' summary.txt \
             | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - > /dev/null
