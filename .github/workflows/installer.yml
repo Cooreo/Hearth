@@ -139,8 +139,22 @@ jobs:
           Note "launch exit code: $($launch.ExitCode)"
           Note 'launch output:'
           $output | Add-Content diagnostics.txt
-          if ($launch.ExitCode -ne 0) { throw "Installed launcher failed to start: exit $($launch.ExitCode)" }
-          if (($output -join "`n") -notmatch 'first_frame_submitted') { throw 'Installed launcher did not report a first frame' }
+          $text = $output -join "`n"
+          if ($launch.ExitCode -ne 0) {
+            if ($text -notmatch 'requires opengl 2\.0\+') {
+              throw "Installed launcher failed to start: exit $($launch.ExitCode)"
+            }
+            # GitHub-hosted Windows runners have no GPU driver, so Windows offers
+            # only its OpenGL 1.1 fallback and no window can be created. This is
+            # the one launch failure that is recorded instead of failing the job.
+            Note 'launch check NOT verified: this runner has no OpenGL 2.0+'
+            $launchResult = 'launch check not verified (no OpenGL 2.0+ on this runner)'
+            'Launch check **not verified**: this runner has no OpenGL 2.0+, so the window cannot be created. Rendering the installed build has to be checked on a desktop with a graphics driver.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          } elseif ($text -notmatch 'first_frame_submitted') {
+            throw 'Installed launcher did not report a first frame'
+          } else {
+            $launchResult = 'launch check passed'
+          }
           $process = Start-Process (Join-Path $destination 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           Note "uninstall exit code: $($process.ExitCode)"
           if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
@@ -150,7 +164,8 @@ jobs:
             if ($left) { throw "Uninstall left files behind: $($left.FullName -join ', ')" }
           }
           if (Test-Path $shortcut) { throw 'Uninstall left the Start menu shortcut behind' }
-          Note 'silent install, launch and uninstall passed'
+          Note "silent install and uninstall passed; $launchResult"
+          "Installer test result: silent install and uninstall passed; $launchResult." | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Publish installer diagnostics
         if: always()
         shell: bash
@@ -193,7 +208,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## Hearth $version
 
-          Download **Hearth-Setup-$version-windows-x64.exe** below and run it. It installs per-user without administrator rights, includes the native launcher and the Java sign-in helper, and creates Start menu and optional desktop shortcuts. Silent installation, a launch check and silent uninstallation were tested in GitHub Actions on the commit this release was built from.
+          Download **Hearth-Setup-$version-windows-x64.exe** below and run it. It installs per-user without administrator rights, includes the native launcher and the Java sign-in helper, and creates Start menu and optional desktop shortcuts. Silent installation, the installed file layout and silent uninstallation were tested in GitHub Actions on the commit this release was built from. The launch check could not run there, because GitHub-hosted Windows runners have no OpenGL 2.0+; starting the installed launcher has to be checked on a desktop with a graphics driver.
 
           ### Setup requirements
           - Windows 10/11 x64 and an OpenGL-capable graphics driver.
