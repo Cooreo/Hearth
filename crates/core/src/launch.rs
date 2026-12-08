@@ -49,6 +49,7 @@ pub fn spawn(
     v: &Version,
     java: &Path,
     id: Identity<'_>,
+    extra_game_args: &[String],
 ) -> Result<Child> {
     safe_component(&instance.id)?;
     let game = root.join("instances").join(&instance.id);
@@ -161,6 +162,7 @@ pub fn spawn(
                 .collect::<Result<Vec<_>>>()?,
         );
     }
+    cmd.args(extra_game_args);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // Hearth is a windowed app with no console of its own; without this,
     // Windows opens a separate console window for the Java game process.

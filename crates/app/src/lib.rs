@@ -4,7 +4,7 @@ pub use eframe::egui;
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use hearth_core::{Instance, Manifest, Settings, VersionEntry};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -69,6 +69,10 @@ enum Message {
     Started(PathBuf),
     Exited(i32),
     Done,
+    ModsSearched(Vec<hearth_core::modrinth::SearchHit>),
+    ModsPlan(hearth_core::modrinth::InstallPlan),
+    ModsRefreshed(Vec<hearth_core::modrinth::InstalledRecord>),
+    ModsFinished,
     Instance(Instance),
     Deleted(String),
     /// The result of reading Prism's account list.
@@ -159,6 +163,18 @@ pub struct Hearth {
     game_log: Option<PathBuf>,
     game_exit: Option<i32>,
     launch_stage: String,
+    game_since: Option<Instant>,
+    game_instance: Option<String>,
+    worlds_for: Option<String>,
+    world_list: Vec<hearth_core::instance::World>,
+    icon_textures: HashMap<PathBuf, egui::TextureHandle>,
+    mods_packs: bool,
+    mod_query: String,
+    search_hits: Vec<hearth_core::modrinth::SearchHit>,
+    mods_busy: bool,
+    install_plan: Option<hearth_core::modrinth::InstallPlan>,
+    installed_records: Vec<hearth_core::modrinth::InstalledRecord>,
+    remove_file: Option<(String, String)>,
     progress: f32,
     logs: std::collections::VecDeque<String>,
     device: Option<(String, String)>,
@@ -238,6 +254,18 @@ impl Hearth {
             game_log: None,
             game_exit: None,
             launch_stage: String::new(),
+            game_since: None,
+            game_instance: None,
+            worlds_for: None,
+            world_list: Vec::new(),
+            icon_textures: HashMap::new(),
+            mods_packs: false,
+            mod_query: String::new(),
+            search_hits: Vec::new(),
+            mods_busy: false,
+            install_plan: None,
+            installed_records: Vec::new(),
+            remove_file: None,
             progress: 0.,
             logs: Default::default(),
             device: None,
@@ -613,7 +641,549 @@ impl Hearth {
             }
         }
     }
+    /// Adds the finished session's length to the launched instance's play
+    /// time. Called when the game exits (cleanly or crashing) and when a
+    /// launch fails after the process started.
+    fn record_play_time(&mut self) {
+        let Some(since) = self.game_since.take() else {
+            return;
+        };
+        let secs = since.elapsed().as_secs();
+        let id = self
+            .game_instance
+            .take()
+            .or_else(|| self.selected().map(|i| i.id.clone()));
+        if secs > 0
+            && let Some(id) = id
+            && let Some(instance) = self.settings.instances.iter_mut().find(|i| i.id == id)
+        {
+            instance.play_seconds = instance.play_seconds.saturating_add(secs);
+            self.persist();
+        }
+    }
     fn launch(&mut self, ctx: &egui::Context) {
+        self.launch_with(ctx, None);
+    }
+    /// Opens the world list for an instance, scanning its saves folder.
+    fn open_worlds(&mut self, instance_id: &str) {
+        self.worlds_for = Some(instance_id.to_owned());
+        self.refresh_worlds();
+        self.refresh_mods();
+    }
+    fn instance_dir(&self, id: &str) -> PathBuf {
+        self.root.join("instances").join(id)
+    }
+    fn refresh_mods(&mut self) {
+        let Some(id) = self.worlds_for.clone() else {
+            return;
+        };
+        self.installed_records = hearth_core::modrinth::load_records(&self.instance_dir(&id));
+    }
+    /// The loader to search mods for, or None for vanilla instances.
+    fn instance_loader(instance: &Instance) -> Option<String> {
+        let loader = instance.loader.trim().to_lowercase();
+        if loader.is_empty() || loader == "vanilla" {
+            None
+        } else {
+            Some(loader)
+        }
+    }
+    fn search_mods(&mut self, ctx: &egui::Context) {
+        if self.mods_busy {
+            return;
+        }
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let kind = if self.mods_packs {
+            "resourcepack"
+        } else {
+            "mod"
+        };
+        let loader = Self::instance_loader(&instance);
+        let query = self.mod_query.clone();
+        let version = instance.version.clone();
+        self.mods_busy = true;
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<Vec<hearth_core::modrinth::SearchHit>> {
+                    let client = hearth_core::modrinth::client()?;
+                    hearth_core::modrinth::search(
+                        &client,
+                        hearth_core::modrinth::BASE,
+                        &query,
+                        kind,
+                        &version,
+                        loader.as_deref(),
+                        0,
+                    )
+                })();
+                match result {
+                    Ok(hits) => send(&tx, &ctx, Message::ModsSearched(hits)),
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::ModsFinished);
+            },
+            ctx,
+        );
+    }
+    fn plan_mod_install(&mut self, ctx: &egui::Context, hit: &hearth_core::modrinth::SearchHit) {
+        if self.mods_busy {
+            return;
+        }
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        let kind = if self.mods_packs {
+            "resourcepack"
+        } else {
+            "mod"
+        };
+        let loader = Self::instance_loader(&instance);
+        let installed: Vec<String> = self
+            .installed_records
+            .iter()
+            .map(|r| r.project_id.clone())
+            .collect();
+        let project_id = hit.project_id.clone();
+        let slug = hit.slug.clone();
+        let title = hit.title.clone();
+        let version = instance.version.clone();
+        self.mods_busy = true;
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<hearth_core::modrinth::InstallPlan> {
+                    let client = hearth_core::modrinth::client()?;
+                    hearth_core::modrinth::plan_install(
+                        &client,
+                        hearth_core::modrinth::BASE,
+                        &project_id,
+                        &slug,
+                        &title,
+                        kind,
+                        &version,
+                        loader.as_deref(),
+                        &installed,
+                    )
+                })();
+                match result {
+                    Ok(plan) => send(&tx, &ctx, Message::ModsPlan(plan)),
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::ModsFinished);
+            },
+            ctx,
+        );
+    }
+    fn confirm_mod_install(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.install_plan.take() else {
+            return;
+        };
+        let Some(id) = self.worlds_for.clone() else {
+            return;
+        };
+        let dir = self.instance_dir(&id);
+        self.mods_busy = true;
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<String> {
+                    let client = hearth_core::modrinth::client()?;
+                    let mut records = hearth_core::modrinth::load_records(&dir);
+                    let mut names = Vec::new();
+                    for planned in &plan.files {
+                        let dest_dir = hearth_core::modrinth::kind_dir(&dir, &planned.kind);
+                        hearth_core::modrinth::install_file(
+                            &client,
+                            &planned.file,
+                            &planned.file.hashes,
+                            &dest_dir,
+                        )?;
+                        hearth_core::modrinth::upsert_record(
+                            &mut records,
+                            hearth_core::modrinth::InstalledRecord {
+                                project_id: planned.project_id.clone(),
+                                slug: planned.slug.clone(),
+                                title: planned.title.clone(),
+                                version_id: planned.version_id.clone(),
+                                file_name: planned.file.filename.clone(),
+                                kind: planned.kind.clone(),
+                            },
+                        );
+                        hearth_core::modrinth::save_records(&dir, &records)?;
+                        names.push(planned.title.clone());
+                    }
+                    Ok(names.join(", "))
+                })();
+                match result {
+                    Ok(names) => {
+                        send(&tx, &ctx, Message::Status(format!("Installed {names}.")));
+                        send(
+                            &tx,
+                            &ctx,
+                            Message::ModsRefreshed(hearth_core::modrinth::load_records(&dir)),
+                        );
+                    }
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::ModsFinished);
+            },
+            ctx,
+        );
+    }
+    fn remove_mod_file(&mut self, ctx: &egui::Context) {
+        let Some((kind, file_name)) = self.remove_file.take() else {
+            return;
+        };
+        let Some(id) = self.worlds_for.clone() else {
+            return;
+        };
+        let dir = self.instance_dir(&id);
+        self.mods_busy = true;
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<()> {
+                    let path = hearth_core::modrinth::kind_dir(&dir, &kind).join(&file_name);
+                    if path.is_file() {
+                        std::fs::remove_file(&path)?;
+                    }
+                    let mut records = hearth_core::modrinth::load_records(&dir);
+                    records.retain(|r| r.file_name != file_name);
+                    hearth_core::modrinth::save_records(&dir, &records)
+                })();
+                match result {
+                    Ok(()) => {
+                        send(&tx, &ctx, Message::Status(format!("Removed {file_name}.")));
+                        send(
+                            &tx,
+                            &ctx,
+                            Message::ModsRefreshed(hearth_core::modrinth::load_records(&dir)),
+                        );
+                    }
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::ModsFinished);
+            },
+            ctx,
+        );
+    }
+    fn refresh_worlds(&mut self) {
+        let Some(id) = self.worlds_for.clone() else {
+            return;
+        };
+        match hearth_core::instance::list_worlds(&self.root, &id) {
+            Ok(worlds) => self.world_list = worlds,
+            Err(e) => {
+                self.world_list.clear();
+                self.status_error = true;
+                self.status = format!("{e:#}");
+            }
+        }
+    }
+    /// Launches the game straight into a world on versions that support
+    /// quick play; older versions are told to use Play instead.
+    fn open_world(&mut self, ctx: &egui::Context, world: &hearth_core::instance::World) {
+        if !world.path.join("level.dat").is_file() {
+            self.status_error = true;
+            self.status = format!(
+                "The world '{}' is gone. The list has been refreshed.",
+                world.name
+            );
+            self.refresh_worlds();
+            return;
+        }
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        if mc_at_least_1_20(&instance.version) {
+            self.launch_with(ctx, Some(world.name.clone()));
+        } else {
+            self.status_error = false;
+            self.status =
+                "This version can't open worlds directly. Press Play and choose the world.".into();
+        }
+    }
+    fn icon_texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.icon_textures.get(path) {
+            return Some(texture.clone());
+        }
+        let image = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
+        let image = image.to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        let texture = ctx.load_texture(
+            path.to_string_lossy().into_owned(),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        self.icon_textures
+            .insert(path.to_path_buf(), texture.clone());
+        Some(texture)
+    }
+    fn world_icon(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        world: &hearth_core::instance::World,
+    ) {
+        if let Some(path) = &world.icon
+            && let Some(texture) = self.icon_texture(ctx, path)
+        {
+            ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(Vec2::splat(64.)));
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.), egui::Sense::hover());
+        block(ui.painter(), rect, block_color(&world.name));
+        let initial = world
+            .name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .collect::<String>();
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(26.),
+            TEXT,
+        );
+    }
+    fn worlds_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let accent = self.accent();
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            self.worlds_for = None;
+            return;
+        };
+        let subtitle = if instance.version.is_empty() {
+            format!("{} · No version chosen", loader_label(&instance.loader))
+        } else {
+            format!("{} · {}", loader_label(&instance.loader), instance.version)
+        };
+        Self::header(ui, "INSTANCE", &instance.name, &subtitle);
+        if action(ui, accent, Tone::Plain, None, "Back", true, "").clicked() {
+            self.worlds_for = None;
+            return;
+        }
+        ui.add_space(14.);
+        ui.heading(RichText::new("Worlds").size(20.));
+        ui.add_space(8.);
+        let worlds = self.world_list.clone();
+        if worlds.is_empty() {
+            ui.label(RichText::new("No worlds yet. Press Play to create one.").color(MUTED));
+        }
+        for world in &worlds {
+            let response = egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .corner_radius(10)
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        self.world_icon(ui, ctx, world);
+                        ui.add_space(12.);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&world.name).size(16.).strong());
+                            ui.label(
+                                RichText::new(hearth_core::launch::format_date_time(
+                                    world.modified,
+                                ))
+                                .color(MUTED)
+                                .size(12.),
+                            );
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if response.clicked() {
+                self.open_world(ctx, world);
+            }
+        }
+        ui.add_space(18.);
+        ui.heading(RichText::new("Mods & packs").size(20.));
+        ui.add_space(8.);
+        let loader_name = instance.loader.trim().to_lowercase();
+        let has_loader = !(loader_name.is_empty() || loader_name == "vanilla");
+        if !self.mods_packs && !has_loader {
+            ui.label(RichText::new("This instance has no mod loader").color(WARN));
+            ui.add_space(6.);
+        } else if has_loader {
+            ui.label(RichText::new(format!(
+                "Mods are searched for the '{loader_name}' loader. \
+                 Hearth can't install mod loaders yet."
+            )));
+            ui.add_space(6.);
+        }
+        ui.horizontal(|ui| {
+            if action(
+                ui,
+                accent,
+                if self.mods_packs {
+                    Tone::Plain
+                } else {
+                    Tone::Primary
+                },
+                None,
+                "Mods",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                self.mods_packs = false;
+            }
+            if action(
+                ui,
+                accent,
+                if self.mods_packs {
+                    Tone::Primary
+                } else {
+                    Tone::Plain
+                },
+                None,
+                "Resource packs",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                self.mods_packs = true;
+            }
+        });
+        ui.add_space(8.);
+        ui.horizontal(|ui| {
+            let edit = ui
+                .add(egui::TextEdit::singleline(&mut self.mod_query).hint_text("Search Modrinth"));
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.search_mods(ctx);
+            }
+            if action(
+                ui,
+                accent,
+                Tone::Primary,
+                Some(Icon::Search),
+                if self.mods_busy {
+                    "Searching…"
+                } else {
+                    "Search"
+                },
+                !self.mods_busy,
+                "",
+            )
+            .clicked()
+            {
+                self.search_mods(ctx);
+            }
+        });
+        ui.add_space(8.);
+        let kind = if self.mods_packs {
+            "resourcepack"
+        } else {
+            "mod"
+        };
+        let hits = self.search_hits.clone();
+        for hit in &hits {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&hit.title).strong());
+                    if !hit.description.is_empty() {
+                        ui.label(RichText::new(&hit.description).color(MUTED).size(12.));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_install = !self.mods_busy && (kind == "resourcepack" || has_loader);
+                    let hint = if kind == "resourcepack" || has_loader {
+                        ""
+                    } else {
+                        "This instance has no mod loader"
+                    };
+                    if action(
+                        ui,
+                        accent,
+                        Tone::Primary,
+                        None,
+                        "Install",
+                        can_install,
+                        hint,
+                    )
+                    .clicked()
+                    {
+                        self.plan_mod_install(ctx, hit);
+                    }
+                });
+            });
+            ui.add_space(6.);
+        }
+        ui.add_space(12.);
+        ui.heading(
+            RichText::new(if self.mods_packs {
+                "Installed resource packs"
+            } else {
+                "Installed mods"
+            })
+            .size(16.),
+        );
+        ui.add_space(6.);
+        let installed =
+            hearth_core::modrinth::installed_files(&self.instance_dir(&instance.id), kind);
+        if installed.is_empty() {
+            ui.label(RichText::new("Nothing installed yet.").color(MUTED));
+        }
+        for file_name in &installed {
+            let display = self
+                .installed_records
+                .iter()
+                .find(|r| &r.file_name == file_name)
+                .map(|r| r.title.clone())
+                .unwrap_or_else(|| file_name.clone());
+            ui.horizontal(|ui| {
+                ui.label(&display);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action(
+                        ui,
+                        accent,
+                        Tone::Quiet,
+                        Some(Icon::Trash),
+                        "Remove",
+                        !self.mods_busy,
+                        "",
+                    )
+                    .clicked()
+                    {
+                        self.remove_file = Some((kind.to_owned(), file_name.clone()));
+                    }
+                });
+            });
+            ui.add_space(4.);
+        }
+    }
+    fn launch_with(&mut self, ctx: &egui::Context, quick_play: Option<String>) {
         if self.busy || self.game {
             return;
         }
@@ -641,10 +1211,15 @@ impl Hearth {
         let root = self.root.clone();
         let java = self.settings.java.clone();
         let env = self.env();
+        let quick_args: Vec<String> = quick_play
+            .map(|w| vec!["--quickPlaySingleplayer".to_owned(), w])
+            .unwrap_or_default();
         self.busy = true;
         self.progress = 0.;
         self.game_exit = None;
         self.launch_stage = "Checking files…".into();
+        self.game_instance = Some(instance.id.clone());
+        self.game_since = None;
         self.status_error = false;
         self.status = self.launch_stage.clone();
         self.background(
@@ -704,6 +1279,7 @@ impl Hearth {
                             uuid: &session.uuid,
                             token: &session.access_token,
                         },
+                        &quick_args,
                     )?;
                     send(&tx, &ctx, Message::Started(log_path));
                     for pipe in [
@@ -867,6 +1443,29 @@ impl Hearth {
         // vertically in its row, so a shorter card sits lower than its
         // neighbour. With Align::Min every card in a row shares the row's
         // top edge, whatever its height and however the row was reached.
+        if items.is_empty() {
+            ui.label(
+                RichText::new("You don't have any instances yet.")
+                    .color(MUTED)
+                    .size(14.),
+            );
+            ui.add_space(8.);
+            if action(
+                ui,
+                accent,
+                Tone::Primary,
+                Some(Icon::Plus),
+                "Create your first instance",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                self.open_new_instance(ctx);
+            }
+            ui.add_space(10.);
+        }
+        let mut cards: Vec<egui::Response> = Vec::new();
         ui.with_layout(
             egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
             |ui| {
@@ -907,15 +1506,26 @@ impl Hearth {
                                         ))
                                         .truncate(),
                                     );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(played_label(i.play_seconds))
+                                                .size(12.)
+                                                .color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
                             });
                         })
                         .response
                         .interact(egui::Sense::click());
                     probe("card", response.rect);
+                    cards.push(response.clone());
                     if response.clicked() {
                         self.settings.selected = i.id.clone();
                         self.persist();
+                        response.request_focus();
+                        self.open_worlds(&i.id);
                     } else if response.hovered() && !selected {
                         ui.painter().rect_stroke(
                             response.rect,
@@ -927,6 +1537,35 @@ impl Hearth {
                 }
             },
         );
+        // Arrow keys move focus (and selection) between the cards; Enter on
+        // the focused card presses Play for the selected instance.
+        let dialog_open = self.new_instance.is_some()
+            || self.change_version.is_some()
+            || self.delete_candidate.is_some()
+            || self.prism.is_some()
+            || self.delete_offer.is_some();
+        if !dialog_open && !items.is_empty() {
+            let forward = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight))
+                || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+            let back = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft))
+                || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+            if forward || back {
+                let current = items
+                    .iter()
+                    .position(|i| i.id == self.settings.selected)
+                    .unwrap_or(0);
+                let next = next_card(current, items.len(), forward);
+                self.settings.selected = items[next].id.clone();
+                self.persist();
+                if let Some(card) = cards.get(next) {
+                    card.request_focus();
+                }
+            }
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter && cards.iter().any(|c| c.has_focus()) {
+                self.launch(ctx);
+            }
+        }
         ui.add_space(8.);
         let has = self.selected().is_some();
         let free = has && !self.busy && !self.game;
@@ -2072,6 +2711,21 @@ impl Hearth {
                                             }
                                         }
                                     }
+                                    if self.status_error {
+                                        if (Action {
+                                            tone: Tone::Quiet,
+                                            icon: Some(Icon::Copy),
+                                            label: "Copy error",
+                                            enabled: true,
+                                            hint: "",
+                                            min_size: Vec2::new(0., 26.),
+                                        })
+                                        .show(ui, accent)
+                                        .clicked()
+                                        {
+                                            ctx.copy_text(self.status.clone());
+                                        }
+                                    }
                                 }
                             });
                             let (rect, response) =
@@ -2125,6 +2779,7 @@ impl Hearth {
                 ] {
                     if nav_item(ui, accent, glyph, label, self.screen == n).clicked() {
                         self.screen = n;
+                        self.worlds_for = None;
                     }
                     ui.add_space(4.);
                 }
@@ -2141,6 +2796,26 @@ impl Hearth {
                     );
                 });
             });
+    }
+    /// Closes the topmost open dialog, if any. Wired to the Esc key.
+    fn close_top_dialog(&mut self) {
+        if self.new_instance.is_some() {
+            self.new_instance = None;
+        } else if self.change_version.is_some() {
+            self.change_version = None;
+        } else if self.delete_candidate.is_some() {
+            self.delete_candidate = None;
+        } else if self.prism.is_some() {
+            self.prism = None;
+        } else if self.delete_offer.is_some() {
+            self.delete_offer = None;
+        } else if self.install_plan.is_some() {
+            self.install_plan = None;
+        } else if self.remove_file.is_some() {
+            self.remove_file = None;
+        } else if self.worlds_for.is_some() {
+            self.worlds_for = None;
+        }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         let accent = self.accent();
@@ -2427,6 +3102,74 @@ impl Hearth {
                 );
             }
         }
+        if let Some(plan) = self.install_plan.clone() {
+            let mut install = false;
+            let response = egui::Modal::new(egui::Id::new("modrinth_install"))
+                .frame(frame)
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading("Install from Modrinth?");
+                    ui.add_space(6.);
+                    for planned in &plan.files {
+                        ui.label(format!("{} — {}", planned.title, planned.file.filename));
+                    }
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Cancel", true, "").clicked() {
+                            self.install_plan = None;
+                        }
+                        if action(ui, accent, Tone::Primary, None, "Install", true, "").clicked() {
+                            install = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.install_plan = None;
+            }
+            if install {
+                self.confirm_mod_install(ctx);
+            }
+        }
+        if let Some((_kind, file_name)) = self.remove_file.clone() {
+            let mut remove = false;
+            let response = egui::Modal::new(egui::Id::new("modrinth_remove"))
+                .frame(frame)
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading("Remove this file?");
+                    ui.add_space(6.);
+                    ui.add(
+                        egui::Label::new(format!("Delete {file_name} from this instance?")).wrap(),
+                    );
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Keep it", true, "").clicked() {
+                            self.remove_file = None;
+                        }
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Danger,
+                            Some(Icon::Trash),
+                            "Remove",
+                            true,
+                            "",
+                        )
+                        .clicked()
+                        {
+                            remove = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.remove_file = None;
+            }
+            if remove {
+                self.remove_mod_file(ctx);
+            }
+        }
     }
     fn drain(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
@@ -2455,6 +3198,8 @@ impl Hearth {
                     self.status_error = false;
                 }
                 Message::Failure(s) => {
+                    self.mods_busy = false;
+                    self.record_play_time();
                     self.launch_stage.clear();
                     self.status = s;
                     self.status_error = true;
@@ -2521,6 +3266,18 @@ impl Hearth {
                     self.loading = false;
                     self.device = None;
                 }
+                Message::ModsSearched(hits) => {
+                    self.search_hits = hits;
+                }
+                Message::ModsPlan(plan) => {
+                    self.install_plan = Some(plan);
+                }
+                Message::ModsRefreshed(records) => {
+                    self.installed_records = records;
+                }
+                Message::ModsFinished => {
+                    self.mods_busy = false;
+                }
                 Message::Log(s) => {
                     if self.logs.len() >= 2000 {
                         self.logs.pop_front();
@@ -2530,6 +3287,7 @@ impl Hearth {
                 Message::Started(log_path) => {
                     self.game = true;
                     self.busy = false;
+                    self.game_since = Some(Instant::now());
                     self.game_log = Some(log_path);
                     self.game_exit = None;
                     self.launch_stage = "Game running".into();
@@ -2539,6 +3297,8 @@ impl Hearth {
                 }
                 Message::Exited(code) => {
                     self.game = false;
+                    self.record_play_time();
+                    self.game_instance = None;
                     self.launch_stage.clear();
                     self.game_exit = Some(code);
                     self.status_error = code != 0;
@@ -2589,17 +3349,26 @@ impl Hearth {
         self.sidebar(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(28.))
-            .show(ctx, |ui| match self.screen {
-                HOME => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.home(ui, ctx));
+            .show(ctx, |ui| {
+                if self.worlds_for.is_some() {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.worlds_ui(ui, ctx));
+                } else {
+                    match self.screen {
+                        HOME => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.home(ui, ctx));
+                        }
+                        VERSIONS => self.versions(ui, ctx),
+                        ACCOUNTS => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.accounts_ui(ui, ctx));
+                        }
+                        CONSOLE => self.console(ui, ctx),
+                        _ => self.settings_ui(ui, ctx),
+                    }
                 }
-                VERSIONS => self.versions(ui, ctx),
-                ACCOUNTS => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.accounts_ui(ui, ctx));
-                }
-                CONSOLE => self.console(ui, ctx),
-                _ => self.settings_ui(ui, ctx),
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_top_dialog();
+        }
         self.dialogs(ctx);
         if self.first {
             self.first = false;
@@ -3739,6 +4508,55 @@ fn open_path(path: &Path) {
     }
     let _ = command.spawn();
 }
+/// Whether a Minecraft version supports `--quickPlaySingleplayer`
+/// (1.20 and newer). Dotted releases compare numerically; week-based
+/// snapshots like `24w14a` count as newer than any 1.x release.
+fn mc_at_least_1_20(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts
+        .next()
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if major != 1 {
+        return major > 1;
+    }
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    minor >= 20
+}
+/// "Played 3 h 12 min" for a total play time, or "Never played" at zero.
+fn played_label(secs: u64) -> String {
+    if secs == 0 {
+        "Never played".into()
+    } else if secs >= 3600 {
+        format!("Played {} h {} min", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("Played {} min", secs / 60)
+    } else {
+        "Played under a minute".into()
+    }
+}
+/// Card navigation wraps around: next past the last card goes to the
+/// first, previous before the first goes to the last.
+fn next_card(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    }
+}
 /// The "Checking files (done/total)" stage label.
 fn checking_label(done: usize, total: usize) -> String {
     format!("Checking files ({done}/{total})")
@@ -3971,6 +4789,35 @@ mod tests {
         assert!(!contains_ignore_case("1.2", "1.21"));
     }
 
+    #[test]
+    fn quick_play_needs_1_20() {
+        assert!(mc_at_least_1_20("1.20"));
+        assert!(mc_at_least_1_20("1.20.1"));
+        assert!(mc_at_least_1_20("1.21.4"));
+        assert!(mc_at_least_1_20("24w14a"));
+        assert!(!mc_at_least_1_20("1.19.4"));
+        assert!(!mc_at_least_1_20("1.8.9"));
+        assert!(!mc_at_least_1_20(""));
+        assert!(!mc_at_least_1_20("snapshot"));
+    }
+    #[test]
+    fn play_time_is_labelled() {
+        assert_eq!(played_label(0), "Never played");
+        assert_eq!(played_label(30), "Played under a minute");
+        assert_eq!(played_label(60), "Played 1 min");
+        assert_eq!(played_label(45 * 60), "Played 45 min");
+        assert_eq!(played_label(3 * 3600 + 12 * 60), "Played 3 h 12 min");
+        assert_eq!(played_label(3600), "Played 1 h 0 min");
+    }
+    #[test]
+    fn card_navigation_wraps_around() {
+        assert_eq!(next_card(0, 3, true), 1);
+        assert_eq!(next_card(2, 3, true), 0);
+        assert_eq!(next_card(0, 3, false), 2);
+        assert_eq!(next_card(1, 3, false), 0);
+        assert_eq!(next_card(0, 1, true), 0);
+        assert_eq!(next_card(0, 0, true), 0);
+    }
     #[test]
     fn play_button_shows_the_launch_stage() {
         assert_eq!(play_label(false, false, ""), "Let's play");

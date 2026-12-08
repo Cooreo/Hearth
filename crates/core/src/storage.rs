@@ -41,6 +41,10 @@ pub struct Instance {
     /// Mod loader id. Older settings files have no loader; empty means vanilla.
     #[serde(default)]
     pub loader: String,
+    /// Total seconds spent in the game across all launches. Older settings
+    /// files have no play time; missing means never played.
+    #[serde(default)]
+    pub play_seconds: u64,
 }
 impl Default for Instance {
     fn default() -> Self {
@@ -51,6 +55,7 @@ impl Default for Instance {
             ram_mb: 4096,
             jvm_args: Vec::new(),
             loader: "vanilla".into(),
+            play_seconds: 0,
         }
     }
 }
@@ -83,4 +88,23 @@ pub fn write_json<T: Serialize>(p: &Path, value: &T) -> Result<()> {
     }
     std::fs::rename(temp, p)?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn play_seconds_defaults_to_never_played() {
+        // Settings files written before play time existed have no such field.
+        let old: Instance = serde_json::from_str(
+            r#"{"id":"a","name":"A","version":"1.21.4","ram_mb":4096,"jvm_args":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.play_seconds, 0);
+        assert_eq!(old.loader, "");
+        let mut played = old;
+        played.play_seconds = 11_520;
+        let json = serde_json::to_string(&played).unwrap();
+        let back: Instance = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.play_seconds, 11_520);
+    }
 }
