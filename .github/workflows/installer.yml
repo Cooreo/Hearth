@@ -35,18 +35,47 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
           gradle -p helper installDist
           if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
+      # Written to the job summary so a packaging failure can be diagnosed from the
+      # run page without downloading logs.
+      - name: Inspect build output
+        shell: pwsh
+        run: |
+          'Helper bundle:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          if (Test-Path -LiteralPath 'helper/build/bundle') {
+            Get-ChildItem -LiteralPath 'helper/build/bundle' -Recurse | ForEach-Object { $_.FullName } | Add-Content $env:GITHUB_STEP_SUMMARY
+          } else {
+            'helper/build/bundle is missing' | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          'Sources:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($file in @('target/release/hearth.exe','helper/build/bundle/auth-helper.jar','helper/build/bundle/lib','helper/licenses','README.md','LICENSE','THIRD_PARTY.md')) {
+            "$file = $(Test-Path -LiteralPath $file)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
       - name: Assemble installer payload
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/hearth.exe dist/
-          Copy-Item helper/build/bundle/auth-helper.jar dist/
-          Copy-Item helper/build/bundle/lib dist/lib -Recurse
-          Copy-Item helper/licenses dist/licenses -Recurse
-          Copy-Item README.md LICENSE THIRD_PARTY.md dist/
-          foreach ($file in @('dist/hearth.exe','dist/auth-helper.jar','dist/lib')) {
-            if (!(Test-Path $file)) { throw "Missing payload component: $file" }
+          $ErrorActionPreference = 'Stop'
+          function Copy-File([string]$source, [string]$destination) {
+            if (!(Test-Path -LiteralPath $source)) { throw "Missing build output: $source" }
+            Copy-Item -LiteralPath $source -Destination $destination -Force
           }
+          if (Test-Path -LiteralPath 'dist') { Remove-Item -LiteralPath 'dist' -Recurse -Force }
+          New-Item -ItemType Directory -Force 'dist' | Out-Null
+          Copy-File 'target/release/hearth.exe' 'dist/hearth.exe'
+          Copy-File 'helper/build/bundle/auth-helper.jar' 'dist/auth-helper.jar'
+          foreach ($folder in @('helper/build/bundle/lib','helper/licenses')) {
+            if (!(Test-Path -LiteralPath $folder)) { throw "Missing build output: $folder" }
+            $name = Split-Path -Leaf $folder
+            New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+            Copy-Item -Path "$folder/*" -Destination "dist/$name" -Recurse -Force
+          }
+          foreach ($file in @('README.md','LICENSE','THIRD_PARTY.md')) {
+            Copy-File $file "dist/$file"
+          }
+          foreach ($file in @('dist/hearth.exe','dist/auth-helper.jar','dist/lib')) {
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing payload component: $file" }
+          }
+          'Installer payload:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem -LiteralPath 'dist' -Recurse | ForEach-Object { $_.FullName } | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Build per-user installer
         shell: pwsh
         run: |

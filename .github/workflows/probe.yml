@@ -13,14 +13,76 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
 jobs:
-  # Measures the code on this commit. The "before" numbers for the base commit
-  # were published by the first run of this workflow (see PROGRESS.md).
-  linux-startup:
+  # Cold first-frame submission with the page cache dropped before every run, on the
+  # base commit and on this commit. A single cold run is too noisy to compare.
+  cold-startup:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: 3564d4d7ccdd39ae49f5a992043039eacbc5acf0
+            label: before
+          - ref: ${{ github.sha }}
+            label: after
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Measure cold first-frame submission (release build, software GL)
+        shell: bash
+        run: |
+          # The log layer colours its output, so strip ANSI sequences before parsing.
+          clean() { sed -E 's/\x1b\[[0-9;]*[mK]//g' "$1"; }
+          rustc --version > cold.txt
+          uname -srm >> cold.txt
+          if ! cargo build --release -p hearth --locked >> cold.txt 2>&1; then
+            tail -20 cold.txt
+            exit 1
+          fi
+          for i in $(seq 1 5); do
+            sudo sysctl -w vm.drop_caches=3 >> cold.txt 2>&1 || true
+            if ! LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a target/release/hearth --smoke-test --trace-startup > run.txt 2>&1; then
+              echo "cold run $i exited non-zero:" >> cold.txt
+              clean run.txt >> cold.txt
+              continue
+            fi
+            if grep -q first_frame_submitted run.txt; then
+              echo "cold run $i: $(grep first_frame_submitted run.txt | clean /dev/stdin)" >> cold.txt
+            else
+              echo "cold run $i produced no trace line:" >> cold.txt
+              clean run.txt >> cold.txt
+            fi
+          done
+          grep -o 'ms=[0-9.]*' cold.txt | cut -d= -f2 | sort -n | awk '{a[NR]=$1} END {if (NR) printf "runs=%d min=%.1f p50=%.1f max=%.1f\n", NR, a[1], a[int((NR+1)/2)], a[NR]; else print "no timings"}' | tee -a cold.txt
+      - name: Publish cold startup measurement
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            printf '```text\n'
+            tail -c 55000 cold.txt
+            printf '\n```\n'
+          } > summary.txt
+          jq -Rs --arg name "Probe / Cold startup (${{ matrix.label }})" --arg title "Cold startup trace on ${{ matrix.ref }}" --arg sha "$GITHUB_SHA" \
+            '{name: $name, head_sha: $sha, status: "completed", conclusion: "neutral", output: {title: $title, summary: .}}' summary.txt \
+            | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - > /dev/null
+  # Warm first-frame submission on this commit: 15 launches in one job, no cache
+  # manipulation. The first run of the job is the only cold one and is included.
+  warm-startup:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config xvfb libgl1-mesa-dri
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -71,7 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http://Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config
+      - run: sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update && sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 install -y libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libdbus-1-dev pkg-config
       - name: Check the workspace with the declared minimum Rust version
         shell: bash
         run: |

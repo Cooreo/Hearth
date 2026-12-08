@@ -167,7 +167,9 @@ impl Hearth {
         style.spacing.scroll.floating = false;
         style.spacing.scroll.bar_width = 10.;
         ctx.set_style(style);
-        let settings = hearth_core::read_json(&root.join("settings.json")).unwrap_or_default();
+        let settings: Settings =
+            hearth_core::read_json(&root.join("settings.json")).unwrap_or_default();
+        Self::apply_motion(&ctx, settings.reduce_motion);
         let (tx, rx) = mpsc::channel();
         Self {
             root,
@@ -202,6 +204,17 @@ impl Hearth {
             checking: [false; 3],
             picking: false,
         }
+    }
+    /// Turns interface animation and smooth scrolling on or off.
+    fn apply_motion(ctx: &egui::Context, reduce: bool) {
+        ctx.style_mut(|style| {
+            style.animation_time = if reduce { 0. } else { 6. / 60. };
+            style.scroll_animation = if reduce {
+                egui::style::ScrollAnimation::none()
+            } else {
+                egui::style::ScrollAnimation::default()
+            };
+        });
     }
     fn background(
         &self,
@@ -857,7 +870,7 @@ impl Hearth {
         );
         let accent = self.accent();
         let target = self.selected().map(|i| i.name.clone());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
             icon(ui.painter(), r, Icon::Search, MUTED);
             ui.add(
@@ -873,6 +886,26 @@ impl Hearth {
                     self.filter = n;
                 }
             }
+        });
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            match &target {
+                Some(name) => ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Choosing a version for {name}.")).color(MUTED),
+                    )
+                    .truncate(),
+                ),
+                None => ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "No instance is selected. Create or select one on Home first.",
+                        )
+                        .color(WARN),
+                    )
+                    .truncate(),
+                ),
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if action(
                     ui,
@@ -889,18 +922,6 @@ impl Hearth {
                 }
             });
         });
-        ui.add_space(6.);
-        match &target {
-            Some(name) => {
-                ui.label(RichText::new(format!("Choosing a version for {name}.")).color(MUTED));
-            }
-            None => {
-                ui.label(
-                    RichText::new("No instance is selected. Create or select one on Home first.")
-                        .color(WARN),
-                );
-            }
-        }
         ui.add_space(8.);
         let needle = self.search.to_lowercase();
         let rows: Vec<usize> = self
@@ -1507,9 +1528,18 @@ impl Hearth {
         let mut check = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             section(ui, "Appearance", |ui| {
-                changed |= ui
+                let toggled = ui
                     .checkbox(&mut self.settings.reduce_motion, "Reduce motion")
                     .changed();
+                if toggled {
+                    changed = true;
+                    Self::apply_motion(ctx, self.settings.reduce_motion);
+                }
+                ui.label(
+                    RichText::new("Turns off interface animation and smooth scrolling.")
+                        .color(MUTED)
+                        .size(12.),
+                );
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
                     ui.label("Accent");
