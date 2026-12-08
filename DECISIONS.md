@@ -48,8 +48,9 @@
 * **Settings:** a single lazy writer preserves edit order and avoids competing
   writes to the same temporary file. UI never joins an I/O worker.
 * **Original visuals:** procedural block/pixel art avoids asset decoding, external
-  fonts, licensing ambiguity, and large startup allocations. Reduced-motion flag
-  disables progress animation. No perpetual background animation burns idle CPU.
+  fonts, licensing ambiguity, and large startup allocations. The Reduce motion
+  setting turns off interface animation and smooth scrolling. No perpetual
+  background animation burns idle CPU.
 * **Build environment:** static.rust-lang.org, crates.io, Maven, release-asset blob
   hosts, Microsoft and Mojang are inaccessible from this sandbox. A local Rust
   formatter/compiler was installed through npm-distributed Rust components;
@@ -100,3 +101,11 @@
   program path contains a missing directory; both were reproduced on a Windows
   runner. Paths are resolved from the executable location, the data folder or
   an explicit absolute setting, never from the process working directory.
+* **Console windows on Windows:** the Java version checks and the sign-in
+  helper are started with `CREATE_NO_WINDOW`, because the launcher is a
+  windowed program. The game process is started without it; whether the
+  game's console window should be hidden is left to the owner.
+* **Installer launch check:** GitHub-hosted Windows runners provide only
+  OpenGL 1.1, so the installed launcher cannot open a window there. The
+  installer workflow records the launch check as not verified and still fails
+  on any other launch error.

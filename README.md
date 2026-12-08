@@ -186,6 +186,8 @@ A real owned-account interactive end-to-end launch and GPU/startup benchmarking
 must be performed on a desktop; this restricted build sandbox has neither a
 display nor Microsoft/Mojang network access. Do not treat metadata unit fixtures as
 proof that all historical clients work on every modern GPU/OS.
+See `PROGRESS.md` for what was verified on this branch and `TEST_PLAN.md` for
+the manual checks that remain.
 
 ## Helper wire protocol
 
