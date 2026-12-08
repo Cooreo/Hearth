@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use hearth_core::{Instance, Manifest, Settings, VersionEntry};
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -65,7 +65,8 @@ enum Message {
     Progress(usize, usize),
     Device(String, String),
     Log(String),
-    Started,
+    /// The game process started; carries its log file path.
+    Started(PathBuf),
     Exited(i32),
     Done,
     Instance(Instance),
@@ -155,6 +156,9 @@ pub struct Hearth {
     busy: bool,
     loading: bool,
     game: bool,
+    game_log: Option<PathBuf>,
+    game_exit: Option<i32>,
+    launch_stage: String,
     progress: f32,
     logs: std::collections::VecDeque<String>,
     device: Option<(String, String)>,
@@ -231,6 +235,9 @@ impl Hearth {
             busy: false,
             loading: false,
             game: false,
+            game_log: None,
+            game_exit: None,
+            launch_stage: String::new(),
             progress: 0.,
             logs: Default::default(),
             device: None,
@@ -636,8 +643,10 @@ impl Hearth {
         let env = self.env();
         self.busy = true;
         self.progress = 0.;
+        self.game_exit = None;
+        self.launch_stage = "Checking files…".into();
         self.status_error = false;
-        self.status = "Preparing your world…".into();
+        self.status = self.launch_stage.clone();
         self.background(
             move |tx, ctx| {
                 let result = (|| -> anyhow::Result<()> {
@@ -670,10 +679,21 @@ impl Hearth {
                     send(
                         &tx,
                         &ctx,
-                        Message::Status("Preparing the right Java runtime…".into()),
+                        Message::Status("Starting Java".into()),
                     );
                     let runtime =
                         hearth_core::install::java(&d, &root, &version, &java, &progress)?;
+                    let log_path = hearth_core::launch::create_game_log(
+                        &root,
+                        &instance,
+                        hearth_auth::now(),
+                    )?;
+                    let log_file = std::sync::Arc::new(std::sync::Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_path)?,
+                    ));
                     let mut child = hearth_core::launch::spawn(
                         &root,
                         &instance,
@@ -685,7 +705,7 @@ impl Hearth {
                             token: &session.access_token,
                         },
                     )?;
-                    send(&tx, &ctx, Message::Started);
+                    send(&tx, &ctx, Message::Started(log_path));
                     for pipe in [
                         child
                             .stdout
@@ -702,9 +722,14 @@ impl Hearth {
                         let tx = tx.clone();
                         let ctx = ctx.clone();
                         let token = session.access_token.clone();
+                        let log_file = log_file.clone();
                         std::thread::spawn(move || {
                             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                                 let clean = line.replace(&token, "[redacted]");
+                                if let Ok(mut file) = log_file.lock() {
+                                    let _ = writeln!(file, "{clean}");
+                                    let _ = file.flush();
+                                }
                                 send(&tx, &ctx, Message::Log(clean));
                             }
                         });
@@ -1957,12 +1982,14 @@ impl Hearth {
                 probe("play_track", track);
                 let p = ui.painter();
                 p.rect_filled(track, 1.5, LINE);
-                if self.busy {
+                if self.busy || self.game {
+                    let fill = if self.game {
+                        1.
+                    } else {
+                        self.progress.clamp(0., 1.)
+                    };
                     p.rect_filled(
-                        Rect::from_min_size(
-                            track.min,
-                            Vec2::new(track.width() * self.progress.clamp(0., 1.), 3.),
-                        ),
+                        Rect::from_min_size(track.min, Vec2::new(track.width() * fill, 3.)),
                         1.5,
                         accent,
                     );
@@ -1970,23 +1997,16 @@ impl Hearth {
                 ui.add_space(10.);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let playable = blocker.is_none() && !self.busy && !self.game;
-                    let hint = if self.game {
-                        "Minecraft is running."
-                    } else if self.busy {
-                        "Hearth is working on it."
+                    let stage = play_label(self.game, self.busy, &self.launch_stage);
+                    let hint = if self.game || self.busy {
+                        stage.as_str()
                     } else {
                         blocker.map(|(reason, _)| reason).unwrap_or("")
                     };
                     let play = Action {
                         tone: Tone::Primary,
                         icon: Some(Icon::Play),
-                        label: if self.game {
-                            "Playing"
-                        } else if self.busy {
-                            "Preparing…"
-                        } else {
-                            "Let's play"
-                        },
+                        label: &stage,
                         enabled: playable,
                         hint,
                         min_size: Vec2::new(168., 46.),
@@ -2033,6 +2053,23 @@ impl Hearth {
                                         .clicked()
                                         {
                                             self.screen = screen;
+                                        }
+                                    }
+                                    if self.game_exit.is_some_and(|c| c != 0) {
+                                        if let Some(log) = self.game_log.clone() {
+                                            if (Action {
+                                                tone: Tone::Quiet,
+                                                icon: Some(Icon::Folder),
+                                                label: "Open log",
+                                                enabled: true,
+                                                hint: "",
+                                                min_size: Vec2::new(0., 26.),
+                                            })
+                                            .show(ui, accent)
+                                            .clicked()
+                                            {
+                                                open_path(&log);
+                                            }
                                         }
                                     }
                                 }
@@ -2411,10 +2448,14 @@ impl Hearth {
                     self.account = self.account.min(self.accounts.len().saturating_sub(1));
                 }
                 Message::Status(s) => {
+                    if s == "Starting Java" {
+                        self.launch_stage = s.clone();
+                    }
                     self.status = s;
                     self.status_error = false;
                 }
                 Message::Failure(s) => {
+                    self.launch_stage.clear();
                     self.status = s;
                     self.status_error = true;
                 }
@@ -2466,11 +2507,17 @@ impl Hearth {
                 }
                 Message::Progress(n, total) => {
                     self.progress = n as f32 / total.max(1) as f32;
-                    self.status = format!("Preparing files · {n} / {total}");
+                    // File counts belong to the checking stage; later stages
+                    // (starting Java) keep their own label.
+                    if self.launch_stage.starts_with("Checking files") {
+                        self.launch_stage = checking_label(n, total);
+                        self.status = self.launch_stage.clone();
+                    }
                 }
                 Message::Device(url, code) => self.device = Some((url, code)),
                 Message::Done => {
                     self.busy = false;
+                    self.launch_stage.clear();
                     self.loading = false;
                     self.device = None;
                 }
@@ -2480,22 +2527,25 @@ impl Hearth {
                     }
                     self.logs.push_back(s);
                 }
-                Message::Started => {
+                Message::Started(log_path) => {
                     self.game = true;
                     self.busy = false;
+                    self.game_log = Some(log_path);
+                    self.game_exit = None;
+                    self.launch_stage = "Game running".into();
                     self.installed = installed_versions(&self.root);
                     self.status_error = false;
-                    self.status = "Minecraft is running. Go make something wonderful.".into();
+                    self.status = "Game running".into();
                 }
                 Message::Exited(code) => {
                     self.game = false;
+                    self.launch_stage.clear();
+                    self.game_exit = Some(code);
                     self.status_error = code != 0;
                     self.status = if code == 0 {
                         "Welcome home.".into()
                     } else {
-                        format!(
-                            "Minecraft stopped (exit {code}). Check Console for details. A mod or Java incompatibility is a common cause."
-                        )
+                        format!("Game exited with code {code}")
                     };
                 }
                 Message::Deleted(id) => {
@@ -3662,6 +3712,51 @@ fn spawn_problem(
         },
     }
 }
+/// Opens a file with the platform's default application.
+fn open_path(path: &Path) {
+    #[allow(unused_mut)]
+    let mut command = match std::env::consts::OS {
+        "windows" => {
+            let mut command = std::process::Command::new("cmd");
+            command.arg("/C").arg("start").arg("").arg(path);
+            command
+        }
+        "macos" => {
+            let mut command = std::process::Command::new("open");
+            command.arg(path);
+            command
+        }
+        _ => {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path);
+            command
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = command.spawn();
+}
+/// The "Checking files (done/total)" stage label.
+fn checking_label(done: usize, total: usize) -> String {
+    format!("Checking files ({done}/{total})")
+}
+/// The Play button label for the current launch stage: the static
+/// "Let's play" at rest, the current stage while launching, and
+/// "Game running" once the game process is up.
+fn play_label(game: bool, busy: bool, stage: &str) -> String {
+    if game {
+        "Game running".into()
+    } else if busy && !stage.is_empty() {
+        stage.to_owned()
+    } else if busy {
+        "Preparing…".into()
+    } else {
+        "Let's play".into()
+    }
+}
 fn parse_java_version(text: &str) -> Option<(u32, String)> {
     let start = text.find("version \"")? + 9;
     let rest = &text[start..];
@@ -3876,6 +3971,18 @@ mod tests {
         assert!(!contains_ignore_case("1.2", "1.21"));
     }
 
+    #[test]
+    fn play_button_shows_the_launch_stage() {
+        assert_eq!(play_label(false, false, ""), "Let's play");
+        assert_eq!(
+            play_label(false, true, "Checking files (3/9)"),
+            "Checking files (3/9)"
+        );
+        assert_eq!(play_label(false, true, ""), "Preparing…");
+        assert_eq!(play_label(false, true, "Starting Java"), "Starting Java");
+        assert_eq!(play_label(true, false, "Game running"), "Game running");
+        assert_eq!(checking_label(3, 9), "Checking files (3/9)");
+    }
     #[test]
     fn java_versions_are_parsed() {
         assert_eq!(
