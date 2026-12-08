@@ -7,3 +7,4 @@ pub use model::*;
 pub use storage::*;
 
 pub mod instance;
+pub mod modrinth;

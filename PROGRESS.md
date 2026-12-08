@@ -1,5 +1,62 @@
 # Progress on this branch
 
+## Steps 1–7 on `arena/9a5bbbc3-hearth` (game console, launch stages, play time, keyboard, errors, worlds, Modrinth)
+
+Implemented in order, one commit per step (Steps 3+4 combined at the owner's
+request), each verified by CI on Linux/Windows (macOS when runners were
+available; macOS jobs were repeatedly cancelled in the runner queue by GitHub
+capacity, never by a code failure):
+
+1. Game Java process starts with `CREATE_NO_WINDOW`; stdout/stderr go to a
+   timestamped log in `<instance>/logs` (10 newest kept). Non-zero exit shows
+   "Game exited with code N" with an Open log button.
+2. Play button shows the launch stage: "Checking files (done/total)",
+   "Starting Java", "Game running"; disabled while launching.
+3. Play time per instance (`play_seconds` in instance metadata), shown on
+   cards as "Played 3 h 12 min" / "Never played".
+4. Arrow keys move focus/selection between cards, Enter presses Play, Esc
+   closes dialogs and the world view.
+5. Download errors name the file and the reason; Copy error button copies the
+   full error text; empty Home shows "Create your first instance".
+6. Clicking a card opens its world list (`saves` folders with `level.dat`,
+   newest first, `icon.png` at 64×64 or a placeholder; `level.dat` is never
+   parsed). On 1.20+ a world click launches with `--quickPlaySingleplayer`
+   and the folder name; older versions show guidance instead.
+7. Modrinth "Mods & packs" section in the instance view: search (type,
+   Minecraft version and loader facets), newest matching version, primary
+   file, SHA-512 (SHA-1 fallback) verification before install, required
+   dependencies one level deep listed in a confirm dialog, installs recorded
+   in `modrinth-installed.json` and removable from the installed list. Mods
+   need a loader; resource packs do not. No accounts, no API key, no icons.
+
+### Not verified — needs a real Windows desktop
+
+CI cannot cover these; do not treat them as verified:
+
+* No console window opens next to the game; the log file is written and
+  Open log opens it.
+* Launch stage text on the Play button during a real launch.
+* Play time accumulating on cards after real sessions, including a crash.
+* Keyboard navigation (arrows, Enter, Esc) with real focus behavior.
+* Copy error button pasting the full error; empty-state button opening the
+  dialog.
+* Card click opening worlds; `icon.png` rendering; clicking a world opening
+  that world in-game on 1.20+ via `--quickPlaySingleplayer` with the folder
+  name. **If the game does not open the world by folder name, check the
+  Minecraft Wiki launch-argument page for whether it expects the folder name
+  or the display name, switch to whichever works, and report which.**
+* Modrinth against the real API (the sandbox cannot reach
+  `api.modrinth.com`; response parsing is covered by mock-server tests):
+  search results, installing a mod and a resource pack into a real game
+  (visible in-game), required-dependency installs, hash verification against
+  real files, HTTP 429 handling live, and removal taking effect in-game.
+
+Start-up path is unchanged by these steps (Modrinth and world scanning happen
+only on demand), so start-up time should not regress; no start-up measurement
+was taken on Windows hardware for this branch.
+
+---
+
 Branch `arena/5e0f5ef6-hearth`, based on `3564d4d`. This file records what was
 changed, what was verified and how, and what is still open. The manual checks
 that remain are in `TEST_PLAN.md`.
