@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use hearth_core::{Instance, Manifest, Settings, VersionEntry};
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -65,7 +65,8 @@ enum Message {
     Progress(usize, usize),
     Device(String, String),
     Log(String),
-    Started,
+    /// The game process started; carries its log file path.
+    Started(PathBuf),
     Exited(i32),
     Done,
     Instance(Instance),
@@ -155,6 +156,8 @@ pub struct Hearth {
     busy: bool,
     loading: bool,
     game: bool,
+    game_log: Option<PathBuf>,
+    game_exit: Option<i32>,
     progress: f32,
     logs: std::collections::VecDeque<String>,
     device: Option<(String, String)>,
@@ -231,6 +234,8 @@ impl Hearth {
             busy: false,
             loading: false,
             game: false,
+            game_log: None,
+            game_exit: None,
             progress: 0.,
             logs: Default::default(),
             device: None,
@@ -636,6 +641,7 @@ impl Hearth {
         let env = self.env();
         self.busy = true;
         self.progress = 0.;
+        self.game_exit = None;
         self.status_error = false;
         self.status = "Preparing your world…".into();
         self.background(
@@ -674,6 +680,17 @@ impl Hearth {
                     );
                     let runtime =
                         hearth_core::install::java(&d, &root, &version, &java, &progress)?;
+                    let log_path = hearth_core::launch::create_game_log(
+                        &root,
+                        &instance,
+                        hearth_auth::now(),
+                    )?;
+                    let log_file = std::sync::Arc::new(std::sync::Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log_path)?,
+                    ));
                     let mut child = hearth_core::launch::spawn(
                         &root,
                         &instance,
@@ -685,7 +702,7 @@ impl Hearth {
                             token: &session.access_token,
                         },
                     )?;
-                    send(&tx, &ctx, Message::Started);
+                    send(&tx, &ctx, Message::Started(log_path));
                     for pipe in [
                         child
                             .stdout
@@ -702,9 +719,14 @@ impl Hearth {
                         let tx = tx.clone();
                         let ctx = ctx.clone();
                         let token = session.access_token.clone();
+                        let log_file = log_file.clone();
                         std::thread::spawn(move || {
                             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                                 let clean = line.replace(&token, "[redacted]");
+                                if let Ok(mut file) = log_file.lock() {
+                                    let _ = writeln!(file, "{clean}");
+                                    let _ = file.flush();
+                                }
                                 send(&tx, &ctx, Message::Log(clean));
                             }
                         });
@@ -2035,6 +2057,23 @@ impl Hearth {
                                             self.screen = screen;
                                         }
                                     }
+                                    if self.game_exit.is_some_and(|c| c != 0) {
+                                        if let Some(log) = self.game_log.clone() {
+                                            if (Action {
+                                                tone: Tone::Quiet,
+                                                icon: Some(Icon::Folder),
+                                                label: "Open log",
+                                                enabled: true,
+                                                hint: "",
+                                                min_size: Vec2::new(0., 26.),
+                                            })
+                                            .show(ui, accent)
+                                            .clicked()
+                                            {
+                                                open_path(&log);
+                                            }
+                                        }
+                                    }
                                 }
                             });
                             let (rect, response) =
@@ -2480,22 +2519,23 @@ impl Hearth {
                     }
                     self.logs.push_back(s);
                 }
-                Message::Started => {
+                Message::Started(log_path) => {
                     self.game = true;
                     self.busy = false;
+                    self.game_log = Some(log_path);
+                    self.game_exit = None;
                     self.installed = installed_versions(&self.root);
                     self.status_error = false;
                     self.status = "Minecraft is running. Go make something wonderful.".into();
                 }
                 Message::Exited(code) => {
                     self.game = false;
+                    self.game_exit = Some(code);
                     self.status_error = code != 0;
                     self.status = if code == 0 {
                         "Welcome home.".into()
                     } else {
-                        format!(
-                            "Minecraft stopped (exit {code}). Check Console for details. A mod or Java incompatibility is a common cause."
-                        )
+                        format!("Game exited with code {code}")
                     };
                 }
                 Message::Deleted(id) => {
@@ -3661,6 +3701,33 @@ fn spawn_problem(
             reason: "the system reported an unexpected failure",
         },
     }
+}
+/// Opens a file with the platform's default application.
+fn open_path(path: &Path) {
+    #[allow(unused_mut)]
+    let mut command = match std::env::consts::OS {
+        "windows" => {
+            let mut command = std::process::Command::new("cmd");
+            command.arg("/C").arg("start").arg("").arg(path);
+            command
+        }
+        "macos" => {
+            let mut command = std::process::Command::new("open");
+            command.arg(path);
+            command
+        }
+        _ => {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path);
+            command
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = command.spawn();
 }
 fn parse_java_version(text: &str) -> Option<(u32, String)> {
     let start = text.find("version \"")? + 9;

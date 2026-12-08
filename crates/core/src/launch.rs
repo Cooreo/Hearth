@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 pub struct Identity<'a> {
@@ -161,14 +161,118 @@ pub fn spawn(
                 .collect::<Result<Vec<_>>>()?,
         );
     }
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Cannot launch Minecraft")
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Hearth is a windowed app with no console of its own; without this,
+    // Windows opens a separate console window for the Java game process.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn().context("Cannot launch Minecraft")
+}
+/// Creates the instance's logs folder if needed, prunes old game logs
+/// (keeping the 10 newest `game-*.log` files), and returns the path of a
+/// fresh timestamped log file for this launch.
+pub fn create_game_log(root: &Path, instance: &Instance, now: u64) -> Result<PathBuf> {
+    safe_component(&instance.id)?;
+    let dir = root.join("instances").join(&instance.id).join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("game-{}.log", log_stamp(now)));
+    std::fs::File::create(&path)?;
+    let mut logs: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("game-") && n.ends_with(".log"))
+        })
+        .collect();
+    logs.sort();
+    while logs.len() > 10 {
+        let _ = std::fs::remove_file(logs.remove(0));
+    }
+    Ok(path)
+}
+fn log_stamp(secs: u64) -> String {
+    // Compact YYYYMMDD-HHMMSS: colons are illegal in Windows filenames.
+    let (date, time) = date_time(secs);
+    format!("{}-{}", date.replace('-', ""), time.replace(':', ""))
+}
+/// Formats seconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS` (UTC).
+pub fn format_date_time(secs: u64) -> String {
+    let (date, time) = date_time(secs);
+    format!("{date} {time}")
+}
+fn date_time(secs: u64) -> (String, String) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Civil-from-days algorithm (Howard Hinnant), proleptic Gregorian.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        format!("{y:04}-{m:02}-{d:02}"),
+        format!("{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60),
+    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn date_time_known_epochs() {
+        assert_eq!(date_time(0), ("1970-01-01".into(), "00:00:00".into()));
+        assert_eq!(
+            date_time(1_000_000_000),
+            ("2001-09-09".into(), "01:46:40".into())
+        );
+        assert_eq!(
+            date_time(1_700_000_000),
+            ("2023-11-14".into(), "22:13:20".into())
+        );
+        // 2000 was a leap year.
+        assert_eq!(
+            date_time(951_782_400),
+            ("2000-02-29".into(), "00:00:00".into())
+        );
+        assert_eq!(format_date_time(0), "1970-01-01 00:00:00");
+    }
+    #[test]
+    fn game_log_keeps_ten_newest() {
+        let root = std::env::temp_dir().join(format!("hearth-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let instance = Instance::default();
+        let dir = root.join("instances/home/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("game-2020{i:02}-01.log")), b"old").unwrap();
+        }
+        std::fs::write(dir.join("keep-me.txt"), b"x").unwrap();
+        let path = create_game_log(&root, &instance, 1_700_000_000).unwrap();
+        assert_eq!(path.file_name().unwrap(), "game-20231114-221320.log");
+        assert!(path.is_file());
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        // 12 old logs + the new one = 13 candidates; the 3 oldest are pruned,
+        // unrelated files are left alone.
+        assert_eq!(names.len(), 11);
+        assert!(names.contains(&"keep-me.txt".to_owned()));
+        assert!(!names.contains(&"game-202000-01.log".to_owned()));
+        assert!(names.contains(&"game-20231114-221320.log".to_owned()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn replacement_does_not_split_spaces() {
         let mut m = BTreeMap::new();
