@@ -1,0 +1,3417 @@
+// Nested UI action scopes intentionally mirror enabled state and confirmation boundaries.
+#![allow(clippy::collapsible_if)]
+pub use eframe::egui;
+use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+use hearth_core::{Instance, Manifest, Settings, VersionEntry};
+use std::{
+    collections::HashSet,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const BG: Color32 = Color32::from_rgb(19, 23, 25);
+const SIDEBAR: Color32 = Color32::from_rgb(23, 28, 29);
+const PANEL: Color32 = Color32::from_rgb(27, 32, 34);
+const RAISED: Color32 = Color32::from_rgb(38, 44, 45);
+const SELECTED: Color32 = Color32::from_rgb(45, 49, 43);
+const LINE: Color32 = Color32::from_rgb(52, 60, 61);
+const MUTED: Color32 = Color32::from_rgb(146, 157, 156);
+const DIM: Color32 = Color32::from_rgb(96, 105, 104);
+const TEXT: Color32 = Color32::from_rgb(237, 235, 224);
+const GOOD: Color32 = Color32::from_rgb(125, 181, 154);
+const BAD: Color32 = Color32::from_rgb(232, 134, 122);
+const WARN: Color32 = Color32::from_rgb(237, 165, 89);
+const ACCENTS: [[u8; 3]; 4] = [
+    [237, 165, 89],
+    [125, 181, 154],
+    [143, 160, 219],
+    [209, 146, 169],
+];
+
+const LOADING_VERSIONS: &str = "Loading the official version list…";
+const PICKER_OPEN: &str = "A file picker is already open";
+
+const HOME: usize = 0;
+const VERSIONS: usize = 1;
+const ACCOUNTS: usize = 2;
+const CONSOLE: usize = 3;
+const SETTINGS: usize = 4;
+
+enum Message {
+    Manifest(Manifest),
+    /// The ids of every version installed under the data folder.
+    Installed(HashSet<String>),
+    Accounts(Vec<hearth_auth::Session>),
+    Status(String),
+    Progress(usize, usize),
+    Device(String, String),
+    Log(String),
+    Started,
+    Exited(i32),
+    Done,
+    Instance(Instance),
+    Deleted(String),
+    /// The result of reading Prism's account list.
+    Prism(Result<(PathBuf, hearth_auth::PrismAccounts), String>),
+    /// A failure to show next to the action that caused it.
+    Failure(String),
+    /// Offer to delete a token file that was imported successfully.
+    OfferDelete(PathBuf),
+    /// The path a file picker returned, or `None` when it was cancelled.
+    Picked(Pick, Option<PathBuf>),
+    /// The outcome of a Validate button.
+    Checked(Check, Result<String, String>),
+}
+/// What an authentication worker was asked to do.
+enum AuthAction {
+    Hearth,
+    Prism(hearth_auth::PrismAccount),
+    TokenFile(PathBuf),
+}
+/// What a file picker was opened for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    PrismFolder,
+    TokenFile,
+    HelperJar,
+    HelperJava,
+    GameJava,
+    Archive,
+}
+/// What a Validate button checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    SignIn,
+    Prism,
+    GameJava,
+}
+impl Check {
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstanceAction {
+    Clone,
+    Export,
+}
+pub struct Hearth {
+    root: PathBuf,
+    settings: Settings,
+    manifest: Manifest,
+    installed: HashSet<String>,
+    accounts: Vec<hearth_auth::Session>,
+    account: usize,
+    tx: mpsc::Sender<Message>,
+    rx: mpsc::Receiver<Message>,
+    pub screen: usize,
+    search: String,
+    filter: usize,
+    status: String,
+    busy: bool,
+    loading: bool,
+    game: bool,
+    progress: f32,
+    logs: std::collections::VecDeque<String>,
+    device: Option<(String, String)>,
+    started: Instant,
+    first: bool,
+    trace: bool,
+    smoke: bool,
+    token_file: String,
+    archive: String,
+    delete_candidate: Option<Instance>,
+    status_error: bool,
+    prism: Option<(PathBuf, hearth_auth::PrismAccounts)>,
+    delete_offer: Option<PathBuf>,
+    checks: [Option<Result<String, String>>; 3],
+    checking: [bool; 3],
+    picking: bool,
+}
+fn send(tx: &mpsc::Sender<Message>, ctx: &egui::Context, m: Message) {
+    let _ = tx.send(m);
+    ctx.request_repaint();
+}
+impl Hearth {
+    pub fn new(cc: &eframe::CreationContext<'_>, started: Instant, trace: bool) -> Self {
+        Self::new_in(
+            cc.egui_ctx.clone(),
+            hearth_core::data_dir().unwrap_or_else(|_| PathBuf::from("hearth-data")),
+            started,
+            trace,
+        )
+    }
+    pub fn new_in(ctx: egui::Context, root: PathBuf, started: Instant, trace: bool) -> Self {
+        let mut style = (*ctx.style()).clone();
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = BG;
+        style.visuals.window_fill = PANEL;
+        style.visuals.extreme_bg_color = Color32::from_rgb(30, 35, 36);
+        style.visuals.override_text_color = Some(TEXT);
+        style.visuals.selection.bg_fill = Color32::from_rgb(62, 74, 68);
+        for state in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+            &mut style.visuals.widgets.noninteractive,
+        ] {
+            state.weak_bg_fill = RAISED;
+            state.bg_stroke = Stroke::new(1_f32, LINE);
+            state.corner_radius = CornerRadius::same(6);
+        }
+        style.spacing.item_spacing = Vec2::new(12., 12.);
+        style.spacing.button_padding = Vec2::new(14., 9.);
+        // Solid scroll bars stay visible, so long lists are obviously scrollable.
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 10.;
+        ctx.set_style(style);
+        let settings = hearth_core::read_json(&root.join("settings.json")).unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        Self {
+            root,
+            settings,
+            manifest: Manifest::default(),
+            installed: HashSet::new(),
+            accounts: Vec::new(),
+            account: 0,
+            tx,
+            rx,
+            screen: HOME,
+            search: String::new(),
+            filter: 0,
+            status: "Ready when you are.".into(),
+            busy: false,
+            loading: false,
+            game: false,
+            progress: 0.,
+            logs: Default::default(),
+            device: None,
+            started,
+            first: true,
+            trace,
+            smoke: std::env::args().any(|a| a == "--smoke-test"),
+            token_file: String::new(),
+            archive: String::new(),
+            delete_candidate: None,
+            status_error: false,
+            prism: None,
+            delete_offer: None,
+            checks: Default::default(),
+            checking: [false; 3],
+            picking: false,
+        }
+    }
+    fn background(
+        &self,
+        work: impl FnOnce(mpsc::Sender<Message>, egui::Context) + Send + 'static,
+        ctx: &egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || work(tx, ctx));
+    }
+    fn persist(&self) {
+        static WRITER: std::sync::OnceLock<mpsc::Sender<(PathBuf, Settings)>> =
+            std::sync::OnceLock::new();
+        let writer = WRITER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(PathBuf, Settings)>();
+            std::thread::spawn(move || {
+                for (path, settings) in rx {
+                    if let Err(e) = hearth_core::write_json(&path, &settings) {
+                        tracing::error!("Settings could not be saved: {e}");
+                    }
+                }
+            });
+            tx
+        });
+        let _ = writer.send((self.root.join("settings.json"), self.settings.clone()));
+    }
+
+    fn selected(&self) -> Option<&Instance> {
+        self.settings
+            .instances
+            .iter()
+            .find(|i| i.id == self.settings.selected)
+    }
+    fn accent(&self) -> Color32 {
+        let c = self.settings.accent;
+        Color32::from_rgb(c[0], c[1], c[2])
+    }
+    /// The client ID and helper paths every sign-in, import and renewal uses.
+    fn env(&self) -> hearth_auth::SignInEnv {
+        let client = std::env::var("MSA_CLIENT_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.settings.client_id.clone());
+        hearth_auth::SignInEnv::new(
+            &self.settings.helper_java,
+            &self.settings.helper_jar,
+            &client,
+            &self.root,
+        )
+    }
+    /// Why the selected instance cannot be launched yet, and the screen that fixes it.
+    fn blocker(&self) -> Option<(&'static str, usize)> {
+        let Some(instance) = self.selected() else {
+            return Some(("Create an instance first", HOME));
+        };
+        if instance.version.is_empty() {
+            return Some(("Choose a version first", VERSIONS));
+        }
+        if self.manifest.versions.is_empty() {
+            return Some(("The version list has not loaded yet", VERSIONS));
+        }
+        if !self
+            .manifest
+            .versions
+            .iter()
+            .any(|v| v.id == instance.version)
+        {
+            return Some(("Choose a version from the official list", VERSIONS));
+        }
+        let Some(session) = self.accounts.get(self.account) else {
+            return Some(("Connect an account first", ACCOUNTS));
+        };
+        if session.source == "mock" {
+            return Some(("Connect a real account that owns Minecraft", ACCOUNTS));
+        }
+        if !session.valid() {
+            return Some(("Reconnect your account", ACCOUNTS));
+        }
+        None
+    }
+    fn auth(&mut self, action: AuthAction, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status_error = false;
+        self.status = match &action {
+            AuthAction::Hearth => "Connecting your account…".into(),
+            AuthAction::Prism(a) => format!("Importing {} from Prism…", a.name),
+            AuthAction::TokenFile(_) => "Checking the token file…".into(),
+        };
+        let env = self.env();
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<(Option<String>, Option<PathBuf>)> {
+                    let (session, notice, file) = match action {
+                        AuthAction::Hearth => {
+                            let command = env.helper.clone()?;
+                            let session = hearth_auth::helper(
+                                &command,
+                                serde_json::json!({"command":"login","client_id":env.client_id}),
+                                Duration::from_secs(360),
+                                |e| match e {
+                                    hearth_auth::Event::DeviceCode {
+                                        verification_url,
+                                        user_code,
+                                    } => send(
+                                        &tx,
+                                        &ctx,
+                                        Message::Device(verification_url, user_code),
+                                    ),
+                                    hearth_auth::Event::Progress { stage } => send(
+                                        &tx,
+                                        &ctx,
+                                        Message::Status(format!("Signing in · {stage}")),
+                                    ),
+                                    _ => {}
+                                },
+                            )?;
+                            (session, None, None)
+                        }
+                        AuthAction::Prism(account) => {
+                            let imported = hearth_auth::import_prism_account(&account, &env)?;
+                            (imported.session, imported.notice, None)
+                        }
+                        AuthAction::TokenFile(path) => {
+                            let imported = hearth_auth::import_token_file(&path, &env)?;
+                            (imported.session, imported.notice, Some(path))
+                        }
+                    };
+                    hearth_auth::save(session)?;
+                    send(&tx, &ctx, Message::Accounts(hearth_auth::load()?));
+                    Ok((notice, file))
+                })();
+                match result {
+                    Ok((notice, file)) => {
+                        let text = match notice {
+                            Some(n) => {
+                                format!("Account connected and secured in your OS keychain. {n}")
+                            }
+                            None => "Account connected and secured in your OS keychain.".into(),
+                        };
+                        send(&tx, &ctx, Message::Status(text));
+                        if let Some(path) = file {
+                            send(&tx, &ctx, Message::OfferDelete(path));
+                        }
+                    }
+                    Err(e) => send(&tx, &ctx, Message::Failure(format!("{e:#}"))),
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    /// Reads Prism's account list so the user can pick which account to import.
+    fn load_prism(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status_error = false;
+        self.status = "Looking for Prism accounts…".into();
+        let root = self.root.clone();
+        let configured = self.settings.prism_dir.clone();
+        self.background(
+            move |tx, ctx| {
+                send(
+                    &tx,
+                    &ctx,
+                    Message::Prism(hearth_auth::prism_accounts(&configured, &root)),
+                );
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    /// Downloads the official version list, and notes which versions are installed.
+    fn load_manifest(&mut self, ctx: &egui::Context) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.status_error = false;
+        self.status = LOADING_VERSIONS.into();
+        let root = self.root.clone();
+        self.background(
+            move |tx, ctx| {
+                send(&tx, &ctx, Message::Installed(installed_versions(&root)));
+                match hearth_core::download::Downloader::new()
+                    .and_then(|d| hearth_core::install::manifest(&d, &root))
+                {
+                    Ok(m) => send(&tx, &ctx, Message::Manifest(m)),
+                    Err(e) => send(&tx, &ctx, Message::Failure(e.to_string())),
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    /// Runs a Validate button's checks off the UI thread and reports the outcome inline.
+    fn check(&mut self, what: Check, ctx: &egui::Context) {
+        let slot = what.slot();
+        if self.checking[slot] {
+            return;
+        }
+        self.checking[slot] = true;
+        self.checks[slot] = None;
+        let env = self.env();
+        let root = self.root.clone();
+        let prism = self.settings.prism_dir.clone();
+        let java = self.settings.java.clone();
+        self.background(
+            move |tx, ctx| {
+                let result = match what {
+                    Check::SignIn => check_sign_in(&env),
+                    Check::Prism => check_prism(&prism, &root),
+                    Check::GameJava => check_game_java(&java),
+                };
+                send(&tx, &ctx, Message::Checked(what, result));
+            },
+            ctx,
+        );
+    }
+    /// Opens the system file picker. The dialog's future is created on the UI thread, as
+    /// rfd recommends for macOS, and awaited on a worker so the window keeps painting.
+    fn pick(&mut self, what: Pick, ctx: &egui::Context) {
+        if self.picking {
+            return;
+        }
+        let current = match what {
+            Pick::PrismFolder => &self.settings.prism_dir,
+            Pick::TokenFile => &self.token_file,
+            Pick::HelperJar => &self.settings.helper_jar,
+            Pick::HelperJava => &self.settings.helper_java,
+            Pick::GameJava => &self.settings.java,
+            Pick::Archive => &self.archive,
+        };
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(match what {
+            Pick::PrismFolder => "Choose Prism's data folder",
+            Pick::TokenFile => "Choose a token file",
+            Pick::HelperJar => "Choose the sign-in helper jar",
+            Pick::HelperJava => "Choose the Java executable for the sign-in helper",
+            Pick::GameJava => "Choose the Java executable for Minecraft",
+            Pick::Archive => "Choose a Hearth archive",
+        });
+        if let Some(dir) = start_dir(current) {
+            dialog = dialog.set_directory(dir);
+        }
+        match what {
+            Pick::TokenFile => dialog = dialog.add_filter("JSON files", &["json"]),
+            Pick::HelperJar => dialog = dialog.add_filter("Java archives", &["jar"]),
+            Pick::Archive => dialog = dialog.add_filter("Hearth archives", &["zip"]),
+            Pick::PrismFolder | Pick::HelperJava | Pick::GameJava => {}
+        };
+        self.picking = true;
+        match what {
+            Pick::PrismFolder => {
+                let future = dialog.pick_folder();
+                self.background(
+                    move |tx, ctx| finish_pick(what, block_on(future), &tx, &ctx),
+                    ctx,
+                );
+            }
+            _ => {
+                let future = dialog.pick_file();
+                self.background(
+                    move |tx, ctx| finish_pick(what, block_on(future), &tx, &ctx),
+                    ctx,
+                );
+            }
+        }
+    }
+    fn launch(&mut self, ctx: &egui::Context) {
+        if self.busy || self.game {
+            return;
+        }
+        if let Some((reason, screen)) = self.blocker() {
+            self.status = reason.into();
+            self.status_error = false;
+            self.screen = screen;
+            return;
+        }
+        let Some(instance) = self.selected().cloned() else {
+            return;
+        };
+        let Some(session) = self.accounts.get(self.account).cloned() else {
+            return;
+        };
+        let Some(entry) = self
+            .manifest
+            .versions
+            .iter()
+            .find(|v| v.id == instance.version)
+            .cloned()
+        else {
+            return;
+        };
+        let root = self.root.clone();
+        let java = self.settings.java.clone();
+        let env = self.env();
+        self.busy = true;
+        self.progress = 0.;
+        self.status_error = false;
+        self.status = "Preparing your world…".into();
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<()> {
+                    let session = match hearth_auth::refresh(&session, &env) {
+                        Ok(s) => {
+                            hearth_auth::save(s.clone())?;
+                            s
+                        }
+                        Err(e) if session.valid() && hearth_auth::allows_cached_session(&e) => {
+                            send(
+                                &tx,
+                                &ctx,
+                                Message::Status(format!(
+                                    "Could not renew your session: {e} Using your unexpired, verified session for this launch."
+                                )),
+                            );
+                            session
+                        }
+                        Err(e) => anyhow::bail!("Account Expired or sign-in refused. {e}"),
+                    };
+                    let d = hearth_core::download::Downloader::new()?;
+                    let version =
+                        hearth_core::install::version(&d, &root, &entry).or_else(|_| {
+                            hearth_core::read_json::<hearth_core::Version>(
+                                &root.join("versions").join(&entry.id).join("installed.json"),
+                            )
+                        })?;
+                    let progress = |n, total| send(&tx, &ctx, Message::Progress(n, total));
+                    hearth_core::install::install(&d, &root, &version, &progress)?;
+                    send(
+                        &tx,
+                        &ctx,
+                        Message::Status("Preparing the right Java runtime…".into()),
+                    );
+                    let runtime =
+                        hearth_core::install::java(&d, &root, &version, &java, &progress)?;
+                    let mut child = hearth_core::launch::spawn(
+                        &root,
+                        &instance,
+                        &version,
+                        &runtime,
+                        hearth_core::launch::Identity {
+                            name: &session.name,
+                            uuid: &session.uuid,
+                            token: &session.access_token,
+                        },
+                    )?;
+                    send(&tx, &ctx, Message::Started);
+                    for pipe in [
+                        child
+                            .stdout
+                            .take()
+                            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                        child
+                            .stderr
+                            .take()
+                            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let tx = tx.clone();
+                        let ctx = ctx.clone();
+                        let token = session.access_token.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                                let clean = line.replace(&token, "[redacted]");
+                                send(&tx, &ctx, Message::Log(clean));
+                            }
+                        });
+                    }
+                    let status = child.wait()?;
+                    send(&tx, &ctx, Message::Exited(status.code().unwrap_or(-1)));
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    send(&tx, &ctx, Message::Failure(format!("{e:#}")));
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    fn instance_action(&mut self, action: InstanceAction, ctx: &egui::Context) {
+        let Some(i) = self.selected().cloned() else {
+            return;
+        };
+        self.busy = true;
+        self.status_error = false;
+        self.status = match action {
+            InstanceAction::Clone => format!("Cloning {}…", i.name),
+            InstanceAction::Export => format!("Exporting {}…", i.name),
+        };
+        let root = self.root.clone();
+        self.background(
+            move |tx, ctx| {
+                let result = (|| -> anyhow::Result<()> {
+                    match action {
+                        InstanceAction::Clone => {
+                            let copy = hearth_core::instance::clone_instance(
+                                &root,
+                                &i,
+                                &format!("copy-{}", hearth_auth::now()),
+                            )?;
+                            send(&tx, &ctx, Message::Instance(copy));
+                        }
+                        InstanceAction::Export => {
+                            let file = root.join("exports").join(format!(
+                                "{}-{}.hearth.zip",
+                                i.id,
+                                hearth_auth::now()
+                            ));
+                            hearth_core::instance::export(&root, &i, &file)?;
+                            send(
+                                &tx,
+                                &ctx,
+                                Message::Status(format!("Exported to {}", file.display())),
+                            );
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    send(&tx, &ctx, Message::Failure(e.to_string()));
+                }
+                send(&tx, &ctx, Message::Done);
+            },
+            ctx,
+        );
+    }
+    fn header(ui: &mut egui::Ui, kicker: &str, title: &str, subtitle: &str) {
+        ui.add_space(6.);
+        ui.label(RichText::new(kicker).color(MUTED).size(11.).strong());
+        ui.add_space(2.);
+        ui.heading(RichText::new(title).size(30.));
+        ui.label(RichText::new(subtitle).color(MUTED));
+        ui.add_space(18.);
+    }
+    fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::header(
+            ui,
+            "YOUR NEXT ADVENTURE",
+            "A little closer to home.",
+            "Your worlds, your way. Make yourself comfortable.",
+        );
+        let accent = self.accent();
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 200.), egui::Sense::hover());
+        landscape(ui.painter(), rect);
+        let p = ui.painter().with_clip_rect(rect);
+        p.text(
+            rect.min + Vec2::new(26., 24.),
+            egui::Align2::LEFT_TOP,
+            "THE WORLD IS YOURS",
+            egui::FontId::proportional(11.),
+            Color32::from_rgb(205, 223, 204),
+        );
+        p.text(
+            rect.min + Vec2::new(26., 50.),
+            egui::Align2::LEFT_TOP,
+            "One more block.\nOne more adventure.",
+            egui::FontId::proportional(30.),
+            TEXT,
+        );
+        p.text(
+            rect.min + Vec2::new(26., 134.),
+            egui::Align2::LEFT_TOP,
+            "A familiar place. A fresh beginning.",
+            egui::FontId::proportional(14.),
+            Color32::from_rgb(195, 211, 197),
+        );
+        ui.add_space(22.);
+        ui.horizontal(|ui| {
+            ui.heading("Your instances");
+            ui.label(
+                RichText::new(self.settings.instances.len().to_string())
+                    .color(MUTED)
+                    .size(12.),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action(
+                    ui,
+                    accent,
+                    Tone::Primary,
+                    Some(Icon::Plus),
+                    "New instance",
+                    true,
+                    "",
+                )
+                .clicked()
+                {
+                    let n = self.settings.instances.len() + 1;
+                    let id = format!("world-{}", hearth_auth::now());
+                    self.settings.instances.push(Instance {
+                        id: id.clone(),
+                        name: format!("World {n}"),
+                        ..Instance::default()
+                    });
+                    self.settings.selected = id;
+                    self.persist();
+                    self.status_error = false;
+                    self.status = format!("World {n} is ready. Choose a version for it.");
+                }
+            });
+        });
+        ui.add_space(10.);
+        let items = self.settings.instances.clone();
+        ui.horizontal_wrapped(|ui| {
+            for i in &items {
+                let selected = i.id == self.settings.selected;
+                let detail = if i.version.is_empty() {
+                    "No version chosen".to_owned()
+                } else {
+                    format!("Vanilla · {} · {} GB RAM", i.version, i.ram_mb / 1024)
+                };
+                let response =
+                    egui::Frame::new()
+                        .fill(if selected { SELECTED } else { PANEL })
+                        .stroke(Stroke::new(1.0_f32, if selected { accent } else { LINE }))
+                        .corner_radius(10)
+                        .inner_margin(14.)
+                        .show(ui, |ui| {
+                            ui.set_width(232_f32.min(ui.available_width() - 28.));
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
+                                block(ui.painter(), r, block_color(&i.id));
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&i.name).size(16.).strong())
+                                            .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(detail).size(12.).color(
+                                            if i.version.is_empty() { WARN } else { MUTED },
+                                        ))
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                if response.clicked() {
+                    self.settings.selected = i.id.clone();
+                    self.persist();
+                } else if response.hovered() && !selected {
+                    ui.painter().rect_stroke(
+                        response.rect,
+                        10.,
+                        Stroke::new(1_f32, MUTED),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        });
+        ui.add_space(8.);
+        let has = self.selected().is_some();
+        let free = has && !self.busy && !self.game;
+        let version_set = self.selected().is_some_and(|i| !i.version.is_empty());
+        let busy_hint = if self.busy || self.game {
+            "Hearth is busy"
+        } else {
+            "Select an instance first"
+        };
+        ui.horizontal(|ui| {
+            if action(
+                ui,
+                accent,
+                Tone::Plain,
+                Some(Icon::Versions),
+                if version_set {
+                    "Change version"
+                } else {
+                    "Choose version"
+                },
+                has,
+                "Select an instance first",
+            )
+            .clicked()
+            {
+                self.screen = VERSIONS;
+            }
+            if action(
+                ui,
+                accent,
+                Tone::Quiet,
+                Some(Icon::Copy),
+                "Clone",
+                free,
+                busy_hint,
+            )
+            .clicked()
+            {
+                self.instance_action(InstanceAction::Clone, ctx);
+            }
+            if action(
+                ui,
+                accent,
+                Tone::Quiet,
+                Some(Icon::Export),
+                "Export",
+                free,
+                busy_hint,
+            )
+            .clicked()
+            {
+                self.instance_action(InstanceAction::Export, ctx);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action(
+                    ui,
+                    accent,
+                    Tone::Danger,
+                    Some(Icon::Trash),
+                    "Delete",
+                    free,
+                    busy_hint,
+                )
+                .clicked()
+                {
+                    self.delete_candidate = self.selected().cloned();
+                }
+            });
+        });
+        if !has {
+            ui.add_space(4.);
+            ui.label(
+                RichText::new(
+                    "Select an instance to change its version, clone it, export it or delete it.",
+                )
+                .color(MUTED)
+                .size(12.),
+            );
+        }
+        ui.add_space(14.);
+        ui.label(
+            RichText::new("BUILT FOR QUIET EVENINGS & BIG IDEAS")
+                .size(10.)
+                .color(MUTED),
+        );
+    }
+    fn versions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::header(
+            ui,
+            "FIND YOUR ERA",
+            "Every world starts somewhere.",
+            "Official releases, snapshots, and the versions you grew up with.",
+        );
+        let accent = self.accent();
+        let target = self.selected().map(|i| i.name.clone());
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+            icon(ui.painter(), r, Icon::Search, MUTED);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Search versions…")
+                    .desired_width(200.),
+            );
+            for (n, label) in ["All", "Releases", "Snapshots", "Alpha / Beta"]
+                .iter()
+                .enumerate()
+            {
+                if filter_chip(ui, accent, label, self.filter == n).clicked() {
+                    self.filter = n;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action(
+                    ui,
+                    accent,
+                    Tone::Quiet,
+                    Some(Icon::Reload),
+                    "Reload",
+                    !self.loading,
+                    "The version list is already loading",
+                )
+                .clicked()
+                {
+                    self.load_manifest(ctx);
+                }
+            });
+        });
+        ui.add_space(6.);
+        match &target {
+            Some(name) => {
+                ui.label(RichText::new(format!("Choosing a version for {name}.")).color(MUTED));
+            }
+            None => {
+                ui.label(
+                    RichText::new("No instance is selected. Create or select one on Home first.")
+                        .color(WARN),
+                );
+            }
+        }
+        ui.add_space(8.);
+        let needle = self.search.to_lowercase();
+        let rows: Vec<usize> = self
+            .manifest
+            .versions
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                contains_ignore_case(&v.id, &needle)
+                    && match self.filter {
+                        1 => v.kind == "release",
+                        2 => v.kind == "snapshot",
+                        3 => v.kind == "old_alpha" || v.kind == "old_beta",
+                        _ => true,
+                    }
+            })
+            .map(|(n, _)| n)
+            .collect();
+        let current = self
+            .selected()
+            .map(|i| i.version.clone())
+            .unwrap_or_default();
+        let total = self.manifest.versions.len();
+        if total == 0 {
+            ui.add_space(24.);
+            if self.loading {
+                ui.label(RichText::new(LOADING_VERSIONS).color(MUTED));
+            } else {
+                ui.label(
+                    RichText::new(
+                        "The version list has not loaded. Check your connection and reload.",
+                    )
+                    .color(MUTED),
+                );
+                if action(
+                    ui,
+                    accent,
+                    Tone::Plain,
+                    Some(Icon::Reload),
+                    "Reload the version list",
+                    true,
+                    "",
+                )
+                .clicked()
+                {
+                    self.load_manifest(ctx);
+                }
+            }
+        } else if rows.is_empty() {
+            ui.add_space(24.);
+            ui.label(RichText::new("No version matches this search.").color(MUTED));
+        } else {
+            // Leaves room for the count below the list.
+            let height = (ui.available_height() - 30.).max(160.);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    // 38 points per row plus the spacing between rows.
+                    egui::ScrollArea::vertical().show_rows(ui, 50., rows.len(), |ui, range| {
+                        for &n in &rows[range] {
+                            let v = &self.manifest.versions[n];
+                            let id = v.id.clone();
+                            let installed = self.installed.contains(&id);
+                            if version_row(
+                                ui,
+                                accent,
+                                v,
+                                id == current,
+                                installed,
+                                target.is_some(),
+                            )
+                            .clicked()
+                            {
+                                let mut chosen = None;
+                                if let Some(i) = self
+                                    .settings
+                                    .instances
+                                    .iter_mut()
+                                    .find(|i| i.id == self.settings.selected)
+                                {
+                                    i.version = id.clone();
+                                    chosen = Some(i.name.clone());
+                                }
+                                if let Some(name) = chosen {
+                                    self.status_error = false;
+                                    self.status = format!("{name} now uses {id}.");
+                                    self.persist();
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            ui.add_space(4.);
+            ui.label(
+                RichText::new(format!("Showing {} of {total} versions.", rows.len()))
+                    .size(11.)
+                    .color(MUTED),
+            );
+        }
+    }
+    fn accounts_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::header(
+            ui,
+            "A PLACE OF YOUR OWN",
+            "Bring your account.",
+            "Minecraft: Java Edition ownership is required. Tokens stay in your OS keychain.",
+        );
+        let accent = self.accent();
+        let mut remove = None;
+        if self.accounts.is_empty() {
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1_f32, LINE))
+                .corner_radius(10)
+                .inner_margin(16.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+                        icon(ui.painter(), r, Icon::Accounts, MUTED);
+                        ui.label(RichText::new("No account is connected yet.").strong());
+                    });
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new(
+                            "Sign in with Hearth, or import an account from Prism or a token file.",
+                        )
+                        .color(MUTED)
+                        .size(12.),
+                    );
+                });
+            ui.add_space(10.);
+        }
+        for (n, a) in self.accounts.iter().enumerate() {
+            let active = n == self.account;
+            let mut button_clicked = false;
+            let mut use_clicked = false;
+            let response = egui::Frame::new()
+                .fill(if active { SELECTED } else { PANEL })
+                .stroke(Stroke::new(1.0_f32, if active { accent } else { LINE }))
+                .corner_radius(10)
+                .inner_margin(14.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
+                        avatar(ui.painter(), r, &a.uuid);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&a.name).size(16.).strong())
+                                    .truncate(),
+                            );
+                            ui.horizontal(|ui| {
+                                let (label, color) = if a.valid() {
+                                    ("Connected", GOOD)
+                                } else {
+                                    ("Account expired", BAD)
+                                };
+                                chip_inline(ui, label, color);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(a.source_label()).color(MUTED).size(12.),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action(
+                                ui,
+                                accent,
+                                Tone::Quiet,
+                                Some(Icon::Power),
+                                "Sign out",
+                                true,
+                                "",
+                            )
+                            .clicked()
+                            {
+                                button_clicked = true;
+                                remove = Some(a.uuid.clone());
+                            }
+                            if !active {
+                                use_clicked = action(
+                                    ui,
+                                    accent,
+                                    Tone::Plain,
+                                    Some(Icon::Check),
+                                    "Use this account",
+                                    true,
+                                    "",
+                                )
+                                .clicked();
+                                button_clicked |= use_clicked;
+                            }
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if use_clicked || (response.clicked() && !button_clicked) {
+                self.account = n;
+            }
+            ui.add_space(8.);
+        }
+        if let Some(uuid) = remove {
+            self.background(
+                move |tx, ctx| {
+                    let r = hearth_auth::remove(&uuid).and_then(|_| hearth_auth::load());
+                    match r {
+                        Ok(a) => {
+                            send(&tx, &ctx, Message::Accounts(a));
+                            send(
+                                &tx,
+                                &ctx,
+                                Message::Status(
+                                    "Signed out. The account was removed from your OS keychain."
+                                        .into(),
+                                ),
+                            );
+                        }
+                        Err(e) => send(&tx, &ctx, Message::Failure(e.to_string())),
+                    }
+                },
+                ctx,
+            );
+        }
+        ui.add_space(10.);
+        let env = self.env();
+        let ready = !env.client_id.is_empty();
+        let helper_problem = env.helper.as_ref().err().map(|e| e.to_string());
+        ui.horizontal(|ui| {
+            if action(
+                ui,
+                accent,
+                Tone::Primary,
+                Some(Icon::Key),
+                "Sign in with Hearth",
+                !self.busy && ready,
+                if self.busy {
+                    "Hearth is busy"
+                } else {
+                    "Add your MSA Client ID in Settings > Sign-in first"
+                },
+            )
+            .clicked()
+            {
+                self.auth(AuthAction::Hearth, ctx);
+            }
+            if action(
+                ui,
+                accent,
+                Tone::Plain,
+                Some(Icon::Import),
+                "Import from Prism",
+                !self.busy,
+                "Hearth is busy",
+            )
+            .clicked()
+            {
+                self.load_prism(ctx);
+            }
+        });
+        ui.add_space(8.);
+        match (&helper_problem, ready) {
+            (_, false) => {
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+                    icon(ui.painter(), r, Icon::Warning, WARN);
+                    ui.add(
+                        egui::Label::new(RichText::new(hearth_auth::CLIENT_ID_MISSING).color(WARN))
+                            .wrap(),
+                    );
+                });
+            }
+            (Some(problem), true) => {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+                    icon(ui.painter(), r, Icon::Warning, WARN);
+                    ui.label(RichText::new("The sign-in helper is not ready.").color(WARN));
+                });
+                ui.add(egui::Label::new(RichText::new(problem).color(MUTED).size(12.)).wrap());
+            }
+            (None, true) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Standalone sign-in uses your personal MSA Client ID, the sign-in helper and Java 17+.",
+                        )
+                        .color(MUTED)
+                        .size(12.),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        if !ready || helper_problem.is_some() {
+            if action(
+                ui,
+                accent,
+                Tone::Plain,
+                None,
+                "Open Settings > Sign-in",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                self.screen = SETTINGS;
+            }
+        }
+        if let Some((path, list)) = self.prism.clone() {
+            ui.add_space(14.);
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1_f32, LINE))
+                .corner_radius(10)
+                .inner_margin(16.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Prism accounts in {}", path.display()))
+                                    .color(MUTED)
+                                    .size(12.),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action(ui, accent, Tone::Quiet, None, "Close", true, "").clicked() {
+                                self.prism = None;
+                            }
+                        });
+                    });
+                    ui.add_space(4.);
+                    if list.accounts.is_empty() {
+                        ui.label("This Prism account list has no Microsoft account to import.");
+                    }
+                    for account in &list.accounts {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&account.name).strong());
+                            if account.active {
+                                chip_inline(ui, "Active in Prism", GOOD);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if action(
+                                        ui,
+                                        accent,
+                                        Tone::Primary,
+                                        Some(Icon::Import),
+                                        "Import",
+                                        !self.busy,
+                                        "Hearth is busy",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.auth(AuthAction::Prism(account.clone()), ctx);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+        }
+        ui.add_space(18.);
+        ui.label(RichText::new("Temporary token file import").strong());
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Pick a JSON file with a Minecraft access token, or a Prism accounts.json with one Microsoft account. The file is only read.",
+                )
+                .color(MUTED)
+                .size(12.),
+            )
+            .wrap(),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.token_file)
+                    .hint_text("Path to a token file")
+                    .desired_width(380.),
+            );
+            if action(
+                ui,
+                accent,
+                Tone::Plain,
+                Some(Icon::Folder),
+                "Browse…",
+                !self.picking,
+                PICKER_OPEN,
+            )
+            .clicked()
+            {
+                self.pick(Pick::TokenFile, ctx);
+            }
+        });
+        let token_ready = !self.busy && !self.token_file.trim().is_empty();
+        if action(
+            ui,
+            accent,
+            Tone::Plain,
+            Some(Icon::Check),
+            "Validate and import token file",
+            token_ready,
+            if self.busy {
+                "Hearth is busy"
+            } else {
+                "Choose a token file first"
+            },
+        )
+        .clicked()
+        {
+            self.auth(
+                AuthAction::TokenFile(PathBuf::from(self.token_file.trim())),
+                ctx,
+            );
+        }
+        if !self.status.is_empty() {
+            ui.add_space(12.);
+            ui.add(
+                egui::Label::new(RichText::new(&self.status).color(if self.status_error {
+                    BAD
+                } else {
+                    MUTED
+                }))
+                .wrap(),
+            );
+        }
+        if let Some((url, code)) = &self.device {
+            ui.add_space(18.);
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1_f32, accent))
+                .corner_radius(10)
+                .inner_margin(16.)
+                .show(ui, |ui| {
+                    ui.heading("Finish in your browser");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Open Microsoft's sign-in page and enter this code. Hearth continues on its own.",
+                            )
+                            .color(MUTED)
+                            .size(12.),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.);
+                    ui.label(RichText::new(code).size(28.).monospace().color(accent));
+                    ui.add_space(6.);
+                    ui.horizontal(|ui| {
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Plain,
+                            Some(Icon::Copy),
+                            "Copy code",
+                            true,
+                            "",
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(code.clone());
+                        }
+                        ui.hyperlink_to(RichText::new("Open Microsoft sign-in").strong(), url);
+                    });
+                });
+        }
+    }
+    fn console(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::header(
+            ui,
+            "BEHIND THE BLOCKS",
+            "Live console",
+            "Game output stays in memory. Access tokens are redacted.",
+        );
+        let accent = self.accent();
+        let has = !self.logs.is_empty();
+        ui.horizontal(|ui| {
+            if action(
+                ui,
+                accent,
+                Tone::Quiet,
+                Some(Icon::Trash),
+                "Clear console",
+                has,
+                "There is nothing to clear",
+            )
+            .clicked()
+            {
+                self.logs.clear();
+            }
+            if action(
+                ui,
+                accent,
+                Tone::Quiet,
+                Some(Icon::Copy),
+                "Copy all",
+                has,
+                "There is nothing to copy",
+            )
+            .clicked()
+            {
+                ctx.copy_text(self.logs.make_contiguous().join("\n"));
+            }
+            ui.label(
+                RichText::new(format!("{} lines", self.logs.len()))
+                    .color(MUTED)
+                    .size(12.),
+            );
+        });
+        ui.add_space(6.);
+        if !has {
+            ui.add_space(30.);
+            ui.label(
+                RichText::new("Nothing here yet. Start Minecraft to see its output.").color(MUTED),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.logs {
+                        ui.label(RichText::new(line).monospace().size(11.));
+                    }
+                });
+        }
+    }
+    /// A labelled text field, with a Browse button when a file picker applies.
+    /// Returns whether the text changed and whether Browse was pressed.
+    fn field(
+        ui: &mut egui::Ui,
+        accent: Color32,
+        label: &str,
+        value: &mut String,
+        hint: &str,
+        pick: Option<Pick>,
+        picking: bool,
+    ) -> (bool, bool) {
+        ui.label(RichText::new(label).size(13.));
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .desired_width(420.),
+            );
+            let browse = pick.is_some()
+                && action(
+                    ui,
+                    accent,
+                    Tone::Plain,
+                    Some(Icon::Folder),
+                    "Browse…",
+                    !picking,
+                    PICKER_OPEN,
+                )
+                .clicked();
+            (edit.changed(), browse)
+        })
+        .inner
+    }
+    fn verdict(ui: &mut egui::Ui, result: &Option<Result<String, String>>) {
+        let Some(result) = result else {
+            return;
+        };
+        let (glyph, color, text) = match result {
+            Ok(t) => (Icon::Check, GOOD, t),
+            Err(t) => (Icon::Cross, BAD, t),
+        };
+        ui.add_space(4.);
+        ui.horizontal_top(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+            icon(ui.painter(), r, glyph, color);
+            ui.add(egui::Label::new(RichText::new(text).color(color).size(12.)).wrap());
+        });
+    }
+    fn validate_row(ui: &mut egui::Ui, accent: Color32, label: &str, checking: bool) -> bool {
+        let pressed = action(
+            ui,
+            accent,
+            Tone::Plain,
+            Some(Icon::Check),
+            label,
+            !checking,
+            "This check is already running",
+        )
+        .clicked();
+        if checking {
+            ui.label(RichText::new("Checking…").color(MUTED).size(12.));
+        }
+        pressed
+    }
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        Self::header(
+            ui,
+            "MAKE IT YOURS",
+            "Small details. Big difference.",
+            "Changes are saved locally. Your worlds stay isolated.",
+        );
+        let accent = self.accent();
+        let mut changed = false;
+        let mut browse = None;
+        let mut check = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            section(ui, "Appearance", |ui| {
+                changed |= ui
+                    .checkbox(&mut self.settings.reduce_motion, "Reduce motion")
+                    .changed();
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.label("Accent");
+                    for c in ACCENTS {
+                        let chosen = self.settings.accent == c;
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::splat(30.), egui::Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(rect, 8., Color32::from_rgb(c[0], c[1], c[2]));
+                        if chosen {
+                            p.rect_stroke(
+                                rect.expand(3.),
+                                10.,
+                                Stroke::new(2_f32, TEXT),
+                                egui::StrokeKind::Outside,
+                            );
+                        } else if response.hovered() {
+                            p.rect_stroke(
+                                rect,
+                                8.,
+                                Stroke::new(1_f32, MUTED),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if response.clicked() {
+                            self.settings.accent = c;
+                            changed = true;
+                        }
+                    }
+                });
+            });
+            section(ui, "Sign-in", |ui| {
+                let slot = Check::SignIn.slot();
+                let (edit, _) = Self::field(
+                    ui,
+                    accent,
+                    "Personal MSA Client ID (or set the MSA_CLIENT_ID environment variable)",
+                    &mut self.settings.client_id,
+                    "00000000-0000-0000-0000-000000000000",
+                    None,
+                    self.picking,
+                );
+                changed |= edit;
+                if edit {
+                    self.checks[slot] = None;
+                }
+                let (edit, pick_jar) = Self::field(
+                    ui,
+                    accent,
+                    "Sign-in helper jar (empty uses the installed or bundled auth-helper.jar)",
+                    &mut self.settings.helper_jar,
+                    "auth-helper.jar",
+                    Some(Pick::HelperJar),
+                                    self.picking,
+                );
+                changed |= edit;
+                if edit {
+                    self.checks[slot] = None;
+                }
+                if pick_jar {
+                    browse = Some(Pick::HelperJar);
+                }
+                let (edit, pick_java) = Self::field(
+                    ui,
+                    accent,
+                    "Sign-in helper Java 17+ executable (empty uses java from PATH)",
+                    &mut self.settings.helper_java,
+                    "C:\\Program Files\\Java\\jdk-17\\bin\\java.exe",
+                    Some(Pick::HelperJava),
+                                    self.picking,
+                );
+                changed |= edit;
+                if edit {
+                    self.checks[slot] = None;
+                }
+                if pick_java {
+                    browse = Some(Pick::HelperJava);
+                }
+                ui.add_space(4.);
+                if Self::validate_row(ui, accent, "Validate sign-in setup", self.checking[slot]) {
+                    check = Some(Check::SignIn);
+                }
+                Self::verdict(ui, &self.checks[slot]);
+            });
+            section(ui, "Prism import", |ui| {
+                let slot = Check::Prism.slot();
+                let (edit, pick) = Self::field(
+                    ui,
+                    accent,
+                    "Prism data folder (empty uses Prism's default folder)",
+                    &mut self.settings.prism_dir,
+                    "C:\\Users\\you\\AppData\\Roaming\\PrismLauncher",
+                    Some(Pick::PrismFolder),
+                                    self.picking,
+                );
+                changed |= edit;
+                if edit {
+                    self.checks[slot] = None;
+                }
+                if pick {
+                    browse = Some(Pick::PrismFolder);
+                }
+                ui.add_space(4.);
+                if Self::validate_row(ui, accent, "Validate Prism folder", self.checking[slot]) {
+                    check = Some(Check::Prism);
+                }
+                Self::verdict(ui, &self.checks[slot]);
+            });
+            section(ui, "Java", |ui| {
+                let slot = Check::GameJava.slot();
+                let (edit, pick) = Self::field(
+                    ui,
+                    accent,
+                    "Optional full path to Java. Must match the game's Java requirement.",
+                    &mut self.settings.java,
+                    "Leave empty to let Hearth download the right runtime",
+                    Some(Pick::GameJava),
+                                    self.picking,
+                );
+                changed |= edit;
+                if edit {
+                    self.checks[slot] = None;
+                }
+                if pick {
+                    browse = Some(Pick::GameJava);
+                }
+                ui.add_space(4.);
+                if Self::validate_row(ui, accent, "Validate Java", self.checking[slot]) {
+                    check = Some(Check::GameJava);
+                }
+                Self::verdict(ui, &self.checks[slot]);
+            });
+            section(ui, "Current instance", |ui| {
+                if let Some(i) = self
+                    .settings
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.id == self.settings.selected)
+                {
+                    ui.label("Name");
+                    changed |= ui.text_edit_singleline(&mut i.name).changed();
+                    ui.add_space(4.);
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut i.ram_mb, 512..=32768)
+                                .text("MB of RAM")
+                                .step_by(512.),
+                        )
+                        .changed();
+                    ui.label(
+                        RichText::new(format!("{} GB", i.ram_mb / 1024))
+                            .color(MUTED)
+                            .size(12.),
+                    );
+                    ui.add_space(4.);
+                    ui.label("JVM arguments (one per line)");
+                    let mut args = i.jvm_args.join("\n");
+                    if ui.text_edit_multiline(&mut args).changed() {
+                        i.jvm_args = args
+                            .lines()
+                            .filter(|l| !l.is_empty())
+                            .map(String::from)
+                            .collect();
+                        changed = true;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("No instance is selected. Create or select one on Home.")
+                            .color(MUTED),
+                    );
+                }
+            });
+            section(ui, "Import a Hearth instance", |ui| {
+                let (_edit, pick) = Self::field(
+                    ui,
+                    accent,
+                    "Full path to a .hearth.zip archive",
+                    &mut self.archive,
+                    "C:\\path\\to\\world.hearth.zip",
+                    Some(Pick::Archive),
+                                    self.picking,
+                );
+                if pick {
+                    browse = Some(Pick::Archive);
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Only import archives you trust: JVM arguments and mods can execute code.",
+                        )
+                        .color(MUTED)
+                        .size(12.),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.);
+                let ready = !self.busy && !self.archive.trim().is_empty();
+                if action(
+                    ui,
+                    accent,
+                    Tone::Plain,
+                    Some(Icon::Import),
+                    "Import instance",
+                    ready,
+                    if self.busy {
+                        "Hearth is busy"
+                    } else {
+                        "Choose an archive first"
+                    },
+                )
+                .clicked()
+                {
+                    let root = self.root.clone();
+                    let file = PathBuf::from(self.archive.trim());
+                    self.busy = true;
+                    self.status_error = false;
+                    self.status = "Importing the instance…".into();
+                    self.background(
+                        move |tx, ctx| {
+                            match hearth_core::instance::import(
+                                &root,
+                                &file,
+                                &format!("import-{}", hearth_auth::now()),
+                            ) {
+                                Ok(i) => send(&tx, &ctx, Message::Instance(i)),
+                                Err(e) => send(&tx, &ctx, Message::Failure(e.to_string())),
+                            }
+                            send(&tx, &ctx, Message::Done);
+                        },
+                        ctx,
+                    );
+                }
+            });
+            section(ui, "About", |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Data directory: {}", self.root.display()))
+                            .color(MUTED)
+                            .size(12.),
+                    )
+                    .wrap(),
+                );
+                if action(
+                    ui,
+                    accent,
+                    Tone::Quiet,
+                    Some(Icon::Copy),
+                    "Copy data path",
+                    true,
+                    "",
+                )
+                .clicked()
+                {
+                    ctx.copy_text(self.root.display().to_string());
+                }
+                ui.add_space(4.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Hearth 0.1 · Independent software. Not affiliated with Mojang or Microsoft.",
+                        )
+                        .color(MUTED)
+                        .size(12.),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+        if changed {
+            self.persist();
+        }
+        if let Some(what) = browse {
+            self.pick(what, ctx);
+        }
+        if let Some(what) = check {
+            self.check(what, ctx);
+        }
+    }
+    fn launch_bar(&mut self, ctx: &egui::Context) {
+        let accent = self.accent();
+        let blocker = self.blocker();
+        egui::TopBottomPanel::bottom("launch_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
+            )
+            .show(ctx, |ui| {
+                let (track, _) = ui
+                    .allocate_exact_size(Vec2::new(ui.available_width(), 3.), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(track, 1.5, LINE);
+                if self.busy {
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            track.min,
+                            Vec2::new(track.width() * self.progress.clamp(0., 1.), 3.),
+                        ),
+                        1.5,
+                        accent,
+                    );
+                }
+                ui.add_space(10.);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let playable = blocker.is_none() && !self.busy && !self.game;
+                    let hint = if self.game {
+                        "Minecraft is running."
+                    } else if self.busy {
+                        "Hearth is working on it."
+                    } else {
+                        blocker.map(|(reason, _)| reason).unwrap_or("")
+                    };
+                    if (Action {
+                        tone: Tone::Primary,
+                        icon: Some(Icon::Play),
+                        label: if self.game {
+                            "Playing"
+                        } else if self.busy {
+                            "Preparing…"
+                        } else {
+                            "Let's play"
+                        },
+                        enabled: playable,
+                        hint,
+                        min_size: Vec2::new(168., 46.),
+                    })
+                    .show(ui, accent)
+                    .clicked()
+                    {
+                        self.launch(ctx);
+                    }
+                    ui.add_space(14.);
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 52.),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        self.selected()
+                                            .map(|i| i.name.as_str())
+                                            .unwrap_or("No instance"),
+                                    )
+                                    .strong()
+                                    .size(15.),
+                                );
+                                if let Some(session) = self.accounts.get(self.account) {
+                                    ui.label(
+                                        RichText::new(format!("as {}", session.name))
+                                            .color(MUTED)
+                                            .size(12.),
+                                    );
+                                }
+                                if !self.busy && !self.game {
+                                    if let Some((reason, screen)) = blocker {
+                                        if (Action {
+                                            tone: Tone::Warn,
+                                            icon: Some(Icon::Warning),
+                                            label: reason,
+                                            enabled: true,
+                                            hint: "",
+                                            min_size: Vec2::new(0., 26.),
+                                        })
+                                        .show(ui, accent)
+                                        .clicked()
+                                        {
+                                            self.screen = screen;
+                                        }
+                                    }
+                                }
+                            });
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::new(width, 30.), egui::Sense::hover());
+                            let galley = ui.painter().layout(
+                                self.status.clone(),
+                                egui::FontId::proportional(12.),
+                                Color32::PLACEHOLDER,
+                                width,
+                            );
+                            let overflow = galley.size().y > rect.height() + 1.;
+                            ui.painter().with_clip_rect(rect).galley(
+                                rect.min,
+                                galley,
+                                if self.status_error { BAD } else { MUTED },
+                            );
+                            if overflow {
+                                response.on_hover_text(&self.status);
+                            }
+                        },
+                    );
+                });
+            });
+    }
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        let accent = self.accent();
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(200.)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(18, 20)),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(27.), egui::Sense::hover());
+                    block(ui.painter(), r, accent);
+                    ui.label(RichText::new("hearth").size(26.).strong());
+                });
+                ui.add_space(6.);
+                ui.label(RichText::new("YOUR WORLDS LIVE HERE").size(9.).color(MUTED));
+                ui.add_space(30.);
+                for (n, glyph, label) in [
+                    (HOME, Icon::Home, "Home"),
+                    (VERSIONS, Icon::Versions, "Versions"),
+                    (ACCOUNTS, Icon::Accounts, "Accounts"),
+                    (CONSOLE, Icon::Console, "Console"),
+                    (SETTINGS, Icon::Settings, "Settings"),
+                ] {
+                    if nav_item(ui, accent, glyph, label, self.screen == n).clicked() {
+                        self.screen = n;
+                    }
+                    ui.add_space(4.);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("INDEPENDENT. PERSONAL.")
+                            .size(9.)
+                            .color(MUTED),
+                    );
+                    ui.label(
+                        RichText::new("A good place to begin.")
+                            .size(12.)
+                            .color(MUTED),
+                    );
+                });
+            });
+    }
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let accent = self.accent();
+        let frame = egui::Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1_f32, LINE))
+            .corner_radius(12)
+            .inner_margin(22.);
+        if let Some(i) = self.delete_candidate.clone() {
+            let mut confirm = false;
+            let response = egui::Modal::new(egui::Id::new("delete_instance"))
+                .frame(frame.clone())
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading("Permanently delete this instance?");
+                    ui.add_space(6.);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "Delete {} and ALL its worlds, screenshots and settings? This cannot be undone. Export a backup first.",
+                            i.name
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Keep instance", true, "").clicked()
+                        {
+                            self.delete_candidate = None;
+                        }
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Danger,
+                            Some(Icon::Trash),
+                            "Delete permanently",
+                            true,
+                            "",
+                        )
+                        .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.delete_candidate = None;
+            }
+            if confirm {
+                let root = self.root.clone();
+                self.busy = true;
+                self.status_error = false;
+                self.status = format!("Deleting {}…", i.name);
+                self.delete_candidate = None;
+                self.background(
+                    move |tx, ctx| {
+                        match hearth_core::instance::delete(&root, &i) {
+                            Ok(()) => send(&tx, &ctx, Message::Deleted(i.id)),
+                            Err(e) => send(&tx, &ctx, Message::Failure(e.to_string())),
+                        }
+                        send(&tx, &ctx, Message::Done);
+                    },
+                    ctx,
+                );
+            }
+        }
+        if let Some(path) = self.delete_offer.clone() {
+            let mut confirm = false;
+            let response = egui::Modal::new(egui::Id::new("delete_token_file"))
+                .frame(frame)
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading("Token file imported");
+                    ui.add_space(6.);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} was imported and is no longer needed. Delete the file from disk?",
+                            path.display()
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Keep the file", true, "")
+                            .clicked()
+                        {
+                            self.delete_offer = None;
+                        }
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Danger,
+                            Some(Icon::Trash),
+                            "Delete the file",
+                            true,
+                            "",
+                        )
+                        .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.delete_offer = None;
+            }
+            if confirm {
+                self.delete_offer = None;
+                self.background(
+                    move |tx, ctx| match std::fs::remove_file(&path) {
+                        Ok(()) => send(
+                            &tx,
+                            &ctx,
+                            Message::Status(format!("Deleted {}.", path.display())),
+                        ),
+                        Err(_) => send(
+                            &tx,
+                            &ctx,
+                            Message::Failure(format!(
+                                "{} could not be deleted. Delete it yourself if you no longer need it.",
+                                path.display()
+                            )),
+                        ),
+                    },
+                    ctx,
+                );
+            }
+        }
+    }
+    fn drain(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Message::Manifest(m) => {
+                    let n = m.versions.len();
+                    self.manifest = m;
+                    if self.status == LOADING_VERSIONS {
+                        self.status = format!("Loaded {n} official versions.");
+                    }
+                }
+                Message::Installed(set) => self.installed = set,
+                Message::Accounts(a) => {
+                    self.accounts = a;
+                    #[cfg(feature = "mock-auth")]
+                    if self.accounts.is_empty() {
+                        self.accounts.push(hearth_auth::mock_session());
+                    }
+                    self.account = self.account.min(self.accounts.len().saturating_sub(1));
+                }
+                Message::Status(s) => {
+                    self.status = s;
+                    self.status_error = false;
+                }
+                Message::Failure(s) => {
+                    self.status = s;
+                    self.status_error = true;
+                }
+                Message::Prism(result) => match result {
+                    Ok(found) => {
+                        self.status_error = false;
+                        self.status = format!(
+                            "Found {} Microsoft account(s) in Prism. Choose which to import.",
+                            found.1.accounts.len()
+                        );
+                        self.prism = Some(found);
+                    }
+                    Err(e) => {
+                        self.prism = None;
+                        self.status = e;
+                        self.status_error = true;
+                    }
+                },
+                Message::OfferDelete(path) => self.delete_offer = Some(path),
+                Message::Picked(what, path) => {
+                    self.picking = false;
+                    let Some(path) = path else {
+                        continue;
+                    };
+                    let text = path.display().to_string();
+                    match what {
+                        Pick::PrismFolder => self.settings.prism_dir = text,
+                        Pick::HelperJar => self.settings.helper_jar = text,
+                        Pick::HelperJava => self.settings.helper_java = text,
+                        Pick::GameJava => self.settings.java = text,
+                        Pick::TokenFile => self.token_file = text,
+                        Pick::Archive => self.archive = text,
+                    }
+                    if !matches!(what, Pick::TokenFile | Pick::Archive) {
+                        self.persist();
+                        self.check(
+                            match what {
+                                Pick::PrismFolder => Check::Prism,
+                                Pick::GameJava => Check::GameJava,
+                                _ => Check::SignIn,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+                Message::Checked(what, result) => {
+                    self.checking[what.slot()] = false;
+                    self.checks[what.slot()] = Some(result);
+                }
+                Message::Progress(n, total) => {
+                    self.progress = n as f32 / total.max(1) as f32;
+                    self.status = format!("Preparing files · {n} / {total}");
+                }
+                Message::Device(url, code) => self.device = Some((url, code)),
+                Message::Done => {
+                    self.busy = false;
+                    self.loading = false;
+                    self.device = None;
+                }
+                Message::Log(s) => {
+                    if self.logs.len() >= 2000 {
+                        self.logs.pop_front();
+                    }
+                    self.logs.push_back(s);
+                }
+                Message::Started => {
+                    self.game = true;
+                    self.busy = false;
+                    self.installed = installed_versions(&self.root);
+                    self.status_error = false;
+                    self.status = "Minecraft is running. Go make something wonderful.".into();
+                }
+                Message::Exited(code) => {
+                    self.game = false;
+                    self.status_error = code != 0;
+                    self.status = if code == 0 {
+                        "Welcome home.".into()
+                    } else {
+                        format!(
+                            "Minecraft stopped (exit {code}). Check Console for details. A mod or Java incompatibility is a common cause."
+                        )
+                    };
+                }
+                Message::Deleted(id) => {
+                    self.settings.instances.retain(|i| i.id != id);
+                    self.settings.selected = self
+                        .settings
+                        .instances
+                        .first()
+                        .map(|i| i.id.clone())
+                        .unwrap_or_default();
+                    self.persist();
+                    self.status_error = false;
+                    self.status = "Instance deleted.".into();
+                }
+                Message::Instance(i) => {
+                    self.status_error = false;
+                    self.status = format!("{} is ready.", i.name);
+                    self.settings.selected = i.id.clone();
+                    self.settings.instances.push(i);
+                    self.persist();
+                }
+            }
+        }
+    }
+}
+impl eframe::App for Hearth {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
+    }
+}
+impl Hearth {
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        self.drain(ctx);
+        if self.smoke {
+            if self.started.elapsed() > Duration::from_secs(2) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.launch_bar(ctx);
+        self.sidebar(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(28.))
+            .show(ctx, |ui| match self.screen {
+                HOME => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.home(ui, ctx));
+                }
+                VERSIONS => self.versions(ui, ctx),
+                ACCOUNTS => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.accounts_ui(ui, ctx));
+                }
+                CONSOLE => self.console(ui, ctx),
+                _ => self.settings_ui(ui, ctx),
+            });
+        self.dialogs(ctx);
+        if self.first {
+            self.first = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if self.trace {
+                tracing::info!(
+                    stage = "first_frame_submitted",
+                    ms = self.started.elapsed().as_secs_f64() * 1000.,
+                    "startup"
+                );
+            }
+            if self.smoke {
+                return;
+            }
+            // Runs only after the first frame has been built. No runtime, scans or keychain on startup.
+            let root = self.root.clone();
+            self.background(
+                move |tx, ctx| {
+                    match hearth_auth::load() {
+                        Ok(a) => send(&tx, &ctx, Message::Accounts(a)),
+                        Err(_) => send(
+                            &tx,
+                            &ctx,
+                            Message::Status(
+                                "OS keychain unavailable. Unlock it before connecting an account."
+                                    .into(),
+                            ),
+                        ),
+                    }
+                    send(&tx, &ctx, Message::Installed(installed_versions(&root)));
+                },
+                ctx,
+            );
+            self.load_manifest(ctx);
+        }
+    }
+}
+
+/// A pixel-art icon, drawn as a grid of squares so it never depends on a font glyph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    Home,
+    Versions,
+    Accounts,
+    Console,
+    Settings,
+    Play,
+    Plus,
+    Folder,
+    Check,
+    Cross,
+    Warning,
+    Trash,
+    Copy,
+    Export,
+    Import,
+    Search,
+    Reload,
+    Key,
+    Power,
+}
+impl Icon {
+    /// `#` is the full colour, `+` a shade of it and `.` empty.
+    fn rows(self) -> &'static [&'static str] {
+        match self {
+            Self::Home => &[
+                "....#....",
+                "...###...",
+                "..#####..",
+                ".#######.",
+                "#########",
+                ".#######.",
+                ".##+++##.",
+                ".##+++##.",
+                ".##+++##.",
+            ],
+            Self::Versions => &[
+                ".........",
+                "##.++++++",
+                ".........",
+                "##.++++++",
+                ".........",
+                "##.++++++",
+                ".........",
+                "##.++++++",
+                ".........",
+            ],
+            Self::Accounts => &[
+                "...###...",
+                "..#####..",
+                "..#####..",
+                "...###...",
+                ".........",
+                "..#####..",
+                ".#######.",
+                ".#######.",
+                ".#######.",
+            ],
+            Self::Console => &[
+                "#########",
+                "#.......#",
+                "#.##....#",
+                "#...##..#",
+                "#.....##.",
+                "#...##..#",
+                "#.##..###",
+                "#.......#",
+                "#########",
+            ],
+            Self::Settings => &[
+                "...###...",
+                ".#.###.#.",
+                ".#######.",
+                "..#####..",
+                "###.#.###",
+                "..#####..",
+                ".#######.",
+                ".#.###.#.",
+                "...###...",
+            ],
+            Self::Play => &[
+                ".##......",
+                ".####....",
+                ".######..",
+                ".########",
+                ".########",
+                ".########",
+                ".######..",
+                ".####....",
+                ".##......",
+            ],
+            Self::Plus => &[
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+                "#########",
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+            ],
+            Self::Folder => &[
+                ".####....",
+                "#####....",
+                "#########",
+                "#########",
+                "#########",
+                "#########",
+                "#########",
+                "#########",
+                ".#######.",
+            ],
+            Self::Check => &[
+                "........#",
+                ".......##",
+                "......##.",
+                ".....##..",
+                "#...##...",
+                "##.##....",
+                ".###.....",
+                "..#......",
+                ".........",
+            ],
+            Self::Cross => &[
+                "#.......#",
+                "##.....##",
+                ".##...##.",
+                "..##.##..",
+                "...###...",
+                "..##.##..",
+                ".##...##.",
+                "##.....##",
+                "#.......#",
+            ],
+            Self::Warning => &[
+                "....#....",
+                "....#....",
+                "...###...",
+                "...###...",
+                "...###...",
+                "...###...",
+                "...###...",
+                ".........",
+                "...###...",
+            ],
+            Self::Trash => &[
+                "...###...",
+                "#########",
+                ".........",
+                ".#######.",
+                ".#+#+#+#.",
+                ".#+#+#+#.",
+                ".#+#+#+#.",
+                ".#######.",
+                "..#####..",
+            ],
+            Self::Copy => &[
+                "#####....",
+                "##.......",
+                "##.#####.",
+                "##.#...#.",
+                "##.#...#.",
+                "##.#...#.",
+                "#####...#.",
+                "...#...#.",
+                "...#####.",
+            ],
+            Self::Export => &[
+                "....#....",
+                "...###...",
+                "..#####..",
+                "....#....",
+                "....#....",
+                ".#######.",
+                ".#.....#.",
+                ".#.....#.",
+                ".#######.",
+            ],
+            Self::Import => &[
+                "....#....",
+                "....#....",
+                "....#....",
+                "..#####..",
+                "...###...",
+                "....#....",
+                ".#######.",
+                ".#.....#.",
+                ".#######.",
+            ],
+            Self::Search => &[
+                ".#####...",
+                "#.....#..",
+                "#.....#..",
+                "#.....#..",
+                ".#####...",
+                "....##...",
+                ".....##..",
+                "......##.",
+                ".......##",
+            ],
+            Self::Reload => &[
+                "..####.#.",
+                ".#....##.",
+                "#.....###",
+                "#.......#",
+                "#.......#",
+                "#.......#",
+                ".#.....#.",
+                "..#####..",
+                ".........",
+            ],
+            Self::Key => &[
+                ".####....",
+                "#....#...",
+                "#....#...",
+                ".####....",
+                "..#......",
+                "..#####..",
+                "..#......",
+                "..####...",
+                "..#......",
+            ],
+            Self::Power => &[
+                "..#####..",
+                ".#.....#.",
+                ".#..#..#.",
+                "....#....",
+                "....#....",
+                "....#....",
+                ".#..#..#.",
+                ".#.....#.",
+                "..#####..",
+            ],
+        }
+    }
+}
+fn icon(p: &egui::Painter, rect: Rect, glyph: Icon, color: Color32) {
+    let rows = glyph.rows();
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1) as f32;
+    // Whole physical pixels keep the squares crisp at any scale factor.
+    let ppp = p.pixels_per_point();
+    let cell = ((rect.width() / cols).min(rect.height() / rows.len() as f32) * ppp)
+        .round()
+        .max(1.)
+        / ppp;
+    let origin = rect.center() - Vec2::new(cols, rows.len() as f32) * cell * 0.5;
+    let origin = Pos2::new(
+        (origin.x * ppp).round() / ppp,
+        (origin.y * ppp).round() / ppp,
+    );
+    for (y, row) in rows.iter().enumerate() {
+        let bytes = row.as_bytes();
+        let mut x = 0;
+        while x < bytes.len() {
+            let mut end = x + 1;
+            while end < bytes.len() && bytes[end] == bytes[x] {
+                end += 1;
+            }
+            let shade = match bytes[x] {
+                b'#' => 1.,
+                b'+' => 0.5,
+                _ => 0.,
+            };
+            if shade > 0. {
+                let cell_rect = Rect::from_min_max(
+                    origin + Vec2::new(x as f32 * cell, y as f32 * cell),
+                    origin + Vec2::new(end as f32 * cell, (y + 1) as f32 * cell),
+                );
+                p.rect_filled(
+                    cell_rect,
+                    CornerRadius::ZERO,
+                    if shade >= 1. {
+                        color
+                    } else {
+                        color.gamma_multiply(shade)
+                    },
+                );
+            }
+            x = end;
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Primary,
+    Plain,
+    Quiet,
+    Warn,
+    Danger,
+}
+/// A button drawn from scratch so its states, icon and label stay consistent.
+struct Action<'a> {
+    tone: Tone,
+    icon: Option<Icon>,
+    label: &'a str,
+    enabled: bool,
+    /// Shown on hover while the action is unavailable.
+    hint: &'a str,
+    min_size: Vec2,
+}
+impl Action<'_> {
+    fn show(self, ui: &mut egui::Ui, accent: Color32) -> egui::Response {
+        let galley = ui.painter().layout_no_wrap(
+            self.label.to_owned(),
+            egui::FontId::proportional(14.),
+            Color32::PLACEHOLDER,
+        );
+        let icon_size = 18.;
+        let gap = if self.icon.is_some() { 8. } else { 0. };
+        let size = Vec2::new(
+            (galley.size().x + icon_size + gap + 28.).max(self.min_size.x),
+            (galley.size().y + 16.).max(self.min_size.y),
+        );
+        let sense = if self.enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        let hovered = self.enabled && response.hovered();
+        let pressed = self.enabled && response.is_pointer_button_down_on();
+        let (fill, stroke, fg) = match self.tone {
+            Tone::Primary => {
+                let fill = if !self.enabled {
+                    RAISED
+                } else if pressed {
+                    accent.gamma_multiply(0.82)
+                } else if hovered {
+                    accent.gamma_multiply(1.1)
+                } else {
+                    accent
+                };
+                (fill, Stroke::NONE, if self.enabled { BG } else { DIM })
+            }
+            Tone::Plain => {
+                let fill = if pressed {
+                    Color32::from_rgb(52, 60, 61)
+                } else if hovered {
+                    Color32::from_rgb(46, 53, 54)
+                } else {
+                    RAISED
+                };
+                (
+                    fill,
+                    Stroke::new(1_f32, LINE),
+                    if self.enabled { TEXT } else { DIM },
+                )
+            }
+            Tone::Quiet => {
+                let fill = if pressed {
+                    RAISED
+                } else if hovered {
+                    Color32::from_rgb(32, 38, 39)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let fg = if !self.enabled {
+                    DIM
+                } else if hovered {
+                    TEXT
+                } else {
+                    MUTED
+                };
+                (fill, Stroke::NONE, fg)
+            }
+            Tone::Warn => {
+                let fill = if pressed {
+                    Color32::from_rgb(60, 50, 36)
+                } else if hovered {
+                    Color32::from_rgb(48, 42, 33)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                (fill, Stroke::NONE, WARN)
+            }
+            Tone::Danger => {
+                let fill = if pressed {
+                    Color32::from_rgb(96, 44, 40)
+                } else if hovered {
+                    Color32::from_rgb(70, 36, 34)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = Stroke::new(
+                    1_f32,
+                    if self.enabled {
+                        BAD.gamma_multiply(0.6)
+                    } else {
+                        LINE
+                    },
+                );
+                (fill, stroke, if self.enabled { BAD } else { DIM })
+            }
+        };
+        let p = ui.painter();
+        p.rect(rect, 8., fill, stroke, egui::StrokeKind::Inside);
+        if self.enabled && response.has_focus() {
+            p.rect_stroke(
+                rect.expand(2.),
+                10.,
+                Stroke::new(1.5_f32, accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let mut x = rect.center().x - (galley.size().x + icon_size + gap) / 2.;
+        if let Some(glyph) = self.icon {
+            icon(
+                p,
+                Rect::from_min_size(
+                    Pos2::new(x, rect.center().y - icon_size / 2.),
+                    Vec2::splat(icon_size),
+                ),
+                glyph,
+                fg,
+            );
+            x += icon_size + gap;
+        }
+        p.galley(
+            Pos2::new(x, rect.center().y - galley.size().y / 2.),
+            galley,
+            fg,
+        );
+        if self.enabled || self.hint.is_empty() {
+            response
+        } else {
+            response.on_hover_text(self.hint)
+        }
+    }
+}
+fn action(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    tone: Tone,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    Action {
+        tone,
+        icon,
+        label,
+        enabled,
+        hint,
+        min_size: Vec2::ZERO,
+    }
+    .show(ui, accent)
+}
+fn nav_item(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    glyph: Icon,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.), egui::Sense::click());
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, 8., SELECTED);
+        p.rect_filled(
+            Rect::from_min_size(
+                rect.min + Vec2::new(0., 9.),
+                Vec2::new(3., rect.height() - 18.),
+            ),
+            1.5,
+            accent,
+        );
+    } else if response.hovered() {
+        p.rect_filled(rect, 8., Color32::from_rgb(31, 37, 38));
+    }
+    let fg = if active {
+        accent
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    icon(
+        p,
+        Rect::from_min_size(
+            Pos2::new(rect.min.x + 12., rect.center().y - 9.),
+            Vec2::splat(18.),
+        ),
+        glyph,
+        fg,
+    );
+    let galley = p.layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(15.),
+        Color32::PLACEHOLDER,
+    );
+    p.galley(
+        Pos2::new(rect.min.x + 42., rect.center().y - galley.size().y / 2.),
+        galley,
+        fg,
+    );
+    response
+}
+fn filter_chip(ui: &mut egui::Ui, accent: Color32, label: &str, active: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(13.),
+        Color32::PLACEHOLDER,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 24., 28.), egui::Sense::click());
+    let (fill, fg) = if active {
+        (accent.gamma_multiply(0.22), accent)
+    } else if response.hovered() {
+        (RAISED, TEXT)
+    } else {
+        (Color32::TRANSPARENT, MUTED)
+    };
+    let p = ui.painter();
+    p.rect(
+        rect,
+        14.,
+        fill,
+        Stroke::new(1_f32, if active { accent } else { LINE }),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x / 2.,
+            rect.center().y - galley.size().y / 2.,
+        ),
+        galley,
+        fg,
+    );
+    response
+}
+fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(11.),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+        + 14.
+}
+/// Paints a small rounded label whose left edge is at `left`; returns its width.
+fn chip(ui: &egui::Ui, left: f32, center_y: f32, text: &str, color: Color32) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(11.),
+        Color32::PLACEHOLDER,
+    );
+    let width = galley.size().x + 14.;
+    let rect = Rect::from_min_max(
+        Pos2::new(left, center_y - 9.),
+        Pos2::new(left + width, center_y + 9.),
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, 9., color.gamma_multiply(0.16));
+    p.rect_stroke(
+        rect,
+        9.,
+        Stroke::new(1_f32, color.gamma_multiply(0.5)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(
+        Pos2::new(rect.min.x + 7., center_y - galley.size().y / 2.),
+        galley,
+        color,
+    );
+    width
+}
+/// Lays out one line of text, shortening it with an ellipsis when it is too wide.
+fn clipped(
+    ui: &egui::Ui,
+    text: &str,
+    size: f32,
+    max_width: f32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let font = egui::FontId::proportional(size);
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    if galley.size().x <= max_width {
+        return galley;
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let mut short: String = chars.iter().collect();
+        short.push('…');
+        let galley = painter.layout_no_wrap(short, font.clone(), Color32::PLACEHOLDER);
+        if galley.size().x <= max_width {
+            return galley;
+        }
+    }
+    painter.layout_no_wrap("…".to_owned(), font, Color32::PLACEHOLDER)
+}
+/// A chip that takes part in the layout, for use inside rows.
+fn chip_inline(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let width = chip_width(ui, text);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 18.), egui::Sense::hover());
+    chip(ui, rect.min.x, rect.center().y, text, color);
+}
+fn kind_of(v: &VersionEntry) -> (&'static str, Color32) {
+    match v.kind.as_str() {
+        "release" => ("Release", GOOD),
+        "snapshot" => ("Snapshot", WARN),
+        "old_alpha" | "old_beta" => ("Alpha / Beta", Color32::from_rgb(143, 160, 219)),
+        _ => ("Other", MUTED),
+    }
+}
+fn version_row(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    v: &VersionEntry,
+    selected: bool,
+    installed: bool,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.), sense);
+    let hovered = enabled && response.hovered();
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8., SELECTED);
+        p.rect_filled(
+            Rect::from_min_size(
+                rect.min + Vec2::new(0., 8.),
+                Vec2::new(3., rect.height() - 16.),
+            ),
+            1.5,
+            accent,
+        );
+    } else if hovered {
+        p.rect_filled(rect, 8., Color32::from_rgb(30, 36, 37));
+    }
+    let fg = if enabled { TEXT } else { DIM };
+    let galley = clipped(ui, &v.id, 16., rect.width() - 190.);
+    p.galley(
+        Pos2::new(rect.min.x + 14., rect.center().y - galley.size().y / 2.),
+        galley,
+        fg,
+    );
+    let mut right = rect.max.x - 12.;
+    if selected {
+        icon(
+            p,
+            Rect::from_min_size(
+                Pos2::new(right - 18., rect.center().y - 9.),
+                Vec2::splat(18.),
+            ),
+            Icon::Check,
+            accent,
+        );
+        right -= 26.;
+    }
+    let (kind, color) = kind_of(v);
+    right -= chip(
+        ui,
+        right - chip_width(ui, kind),
+        rect.center().y,
+        kind,
+        color,
+    );
+    if installed {
+        right -= 6.;
+        chip(
+            ui,
+            right - chip_width(ui, "Installed"),
+            rect.center().y,
+            "Installed",
+            GOOD,
+        );
+    }
+    response
+}
+/// A full-width card with a title, used for each group of settings.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.);
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1_f32, LINE))
+        .corner_radius(10)
+        .inner_margin(16.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(17.).strong());
+            ui.add_space(8.);
+            add(ui);
+        });
+}
+fn block(p: &egui::Painter, r: Rect, c: Color32) {
+    let x = r.left();
+    let y = r.top();
+    let s = r.width();
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(x + s * 0.5, y),
+            Pos2::new(x + s, y + s * 0.25),
+            Pos2::new(x + s * 0.5, y + s * 0.5),
+            Pos2::new(x, y + s * 0.25),
+        ],
+        c,
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(x, y + s * 0.25),
+            Pos2::new(x + s * 0.5, y + s * 0.5),
+            Pos2::new(x + s * 0.5, y + s),
+            Pos2::new(x, y + s * 0.75),
+        ],
+        c.gamma_multiply(0.65),
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(x + s * 0.5, y + s * 0.5),
+            Pos2::new(x + s, y + s * 0.25),
+            Pos2::new(x + s, y + s * 0.75),
+            Pos2::new(x + s * 0.5, y + s),
+        ],
+        c.gamma_multiply(0.45),
+        Stroke::NONE,
+    ));
+}
+fn block_color(id: &str) -> Color32 {
+    const PALETTE: [Color32; 4] = [
+        Color32::from_rgb(109, 139, 94),
+        Color32::from_rgb(94, 141, 138),
+        Color32::from_rgb(120, 128, 190),
+        Color32::from_rgb(186, 126, 150),
+    ];
+    PALETTE[hash(id) % PALETTE.len()]
+}
+fn hash(text: &str) -> usize {
+    text.bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize))
+}
+/// A small pixel-art player face, coloured from the account id.
+fn avatar(p: &egui::Painter, rect: Rect, uuid: &str) {
+    const FACE: [&str; 8] = [
+        "HHHHHHHH", "HHHHHHHH", "HSSSSSSH", "SSSSSSSS", "SWBSSBWS", "SSSSSSSS", "SSMMMSSS",
+        "SSSSSSSS",
+    ];
+    const HAIR: [Color32; 4] = [
+        Color32::from_rgb(74, 58, 44),
+        Color32::from_rgb(52, 66, 84),
+        Color32::from_rgb(96, 60, 48),
+        Color32::from_rgb(58, 70, 52),
+    ];
+    let hair = HAIR[hash(uuid) % HAIR.len()];
+    let cell = rect.width() / 8.;
+    p.rect_filled(rect, 6., Color32::from_rgb(34, 40, 41));
+    for (y, row) in FACE.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            let color = match c {
+                b'H' => hair,
+                b'S' => Color32::from_rgb(198, 152, 116),
+                b'W' => Color32::WHITE,
+                b'B' => Color32::from_rgb(70, 90, 160),
+                _ => Color32::from_rgb(120, 70, 62),
+            };
+            p.rect_filled(
+                Rect::from_min_size(
+                    rect.min + Vec2::new(x as f32 * cell, y as f32 * cell),
+                    Vec2::splat(cell),
+                ),
+                CornerRadius::ZERO,
+                color,
+            );
+        }
+    }
+}
+/// The hero picture: a dusk sky, a low sun, layered hills and one lit cabin.
+fn landscape(p: &egui::Painter, r: Rect) {
+    let p = p.with_clip_rect(r);
+    for (n, (red, green, blue)) in [(34, 52, 50), (38, 58, 55), (42, 63, 59), (46, 68, 62)]
+        .into_iter()
+        .enumerate()
+    {
+        let top = r.top() + r.height() * n as f32 / 4.;
+        p.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(r.left(), top),
+                Pos2::new(r.right(), top + r.height() / 4. + 1.),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgb(red, green, blue),
+        );
+    }
+    let sun = Rect::from_min_size(Pos2::new(r.right() - 96., r.top() + 26.), Vec2::splat(30.));
+    p.rect_filled(
+        sun.expand(6.),
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(211, 179, 119, 36),
+    );
+    p.rect_filled(sun, CornerRadius::ZERO, Color32::from_rgb(211, 179, 119));
+    for n in 0..9 {
+        let pos = Pos2::new(
+            r.right() - 60. - ((n * 53) % 260) as f32,
+            r.top() + 14. + ((n * 29) % 70) as f32,
+        );
+        p.rect_filled(
+            Rect::from_min_size(pos, Vec2::splat(2.)),
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(205, 223, 204, 120),
+        );
+    }
+    let cell = 24.;
+    let base = r.right() - 18. * cell;
+    for (layer, (red, green, blue)) in [(64, 90, 82), (54, 80, 68), (44, 69, 57), (34, 57, 47)]
+        .into_iter()
+        .enumerate()
+    {
+        for x in 0..18 {
+            let height = (((x * 7 + layer * 11) % 13) as f32) * 4. + layer as f32 * 20.;
+            let left = base + x as f32 * cell;
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(left, r.bottom() - height - 26.),
+                    Pos2::new(left + cell, r.bottom()),
+                ),
+                CornerRadius::ZERO,
+                Color32::from_rgb(red, green, blue),
+            );
+        }
+    }
+    p.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(r.left(), r.bottom() - 8.),
+            Pos2::new(r.right(), r.bottom()),
+        ),
+        CornerRadius::ZERO,
+        Color32::from_rgb(30, 52, 43),
+    );
+    let cabin = Pos2::new(base + 4. * cell, r.bottom() - 8.);
+    for (n, width) in [8., 24., 40., 48.].into_iter().enumerate() {
+        p.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(cabin.x + (48. - width) / 2., cabin.y - 42. + n as f32 * 4.),
+                Vec2::new(width, 4.),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgb(88, 60, 48),
+        );
+    }
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(cabin.x + 4., cabin.y - 26.), Vec2::new(40., 26.)),
+        CornerRadius::ZERO,
+        Color32::from_rgb(112, 82, 60),
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(cabin.x + 10., cabin.y - 20.), Vec2::splat(10.)),
+        CornerRadius::ZERO,
+        Color32::from_rgb(237, 190, 110),
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(cabin.x + 28., cabin.y - 20.), Vec2::new(10., 20.)),
+        CornerRadius::ZERO,
+        Color32::from_rgb(74, 52, 42),
+    );
+    for n in 0..12 {
+        let pos = Pos2::new(
+            base + ((n * 43) % 430) as f32,
+            r.bottom() - ((n * 23) % 90) as f32 - 14.,
+        );
+        p.rect_filled(
+            Rect::from_min_size(pos, Vec2::splat(3.)),
+            CornerRadius::ZERO,
+            Color32::from_rgb(155, 169, 104),
+        );
+    }
+}
+fn finish_pick(
+    what: Pick,
+    chosen: Option<rfd::FileHandle>,
+    tx: &mpsc::Sender<Message>,
+    ctx: &egui::Context,
+) {
+    send(
+        tx,
+        ctx,
+        Message::Picked(what, chosen.map(|file| file.path().to_path_buf())),
+    );
+}
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    n.is_empty()
+        || (haystack.len() >= n.len()
+            && haystack
+                .as_bytes()
+                .windows(n.len())
+                .any(|w| w.eq_ignore_ascii_case(n)))
+}
+fn installed_versions(root: &Path) -> HashSet<String> {
+    std::fs::read_dir(root.join("versions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("installed.json").is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .collect()
+}
+/// The folder a file picker should open in: the current value, or its parent.
+fn start_dir(current: &str) -> Option<PathBuf> {
+    let path = Path::new(hearth_auth::paths::clean(current));
+    if path.is_dir() {
+        Some(path.to_path_buf())
+    } else {
+        path.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+    }
+}
+struct Wake(std::thread::Thread);
+impl std::task::Wake for Wake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.unpark();
+    }
+}
+/// Waits for a future on the current thread. The file picker futures are created
+/// and polled on the same worker thread, so they never need to be `Send`.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = Box::pin(future);
+    let waker = std::task::Waker::from(std::sync::Arc::new(Wake(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => return value,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+fn is_guid(value: &str) -> bool {
+    let groups = [8usize, 4, 4, 4, 12];
+    let mut parts = value.split('-');
+    groups.iter().all(|len| {
+        parts
+            .next()
+            .is_some_and(|part| part.len() == *len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) && parts.next().is_none()
+}
+fn spawn_problem(
+    program: &hearth_auth::JavaProgram,
+    error: &std::io::Error,
+) -> hearth_auth::SetupError {
+    match (program, error.kind()) {
+        (hearth_auth::JavaProgram::OnPath(name), std::io::ErrorKind::NotFound) => {
+            hearth_auth::SetupError::JavaNotOnPath { name: name.clone() }
+        }
+        (hearth_auth::JavaProgram::File(path), std::io::ErrorKind::NotFound) => {
+            hearth_auth::SetupError::JavaMissing { path: path.clone() }
+        }
+        (hearth_auth::JavaProgram::File(path), std::io::ErrorKind::PermissionDenied) => {
+            hearth_auth::SetupError::JavaNotExecutable { path: path.clone() }
+        }
+        (_, std::io::ErrorKind::PermissionDenied) => hearth_auth::SetupError::Spawn {
+            program: program.display(),
+            reason: "permission denied",
+        },
+        _ => hearth_auth::SetupError::Spawn {
+            program: program.display(),
+            reason: "the system reported an unexpected failure",
+        },
+    }
+}
+fn parse_java_version(text: &str) -> Option<(u32, String)> {
+    let start = text.find("version \"")? + 9;
+    let rest = &text[start..];
+    let version = &rest[..rest.find('"')?];
+    let mut parts = version.split(['.', '-', '+', '_']);
+    let major = match (parts.next()?, parts.next()) {
+        ("1", Some(minor)) => minor.parse().ok()?,
+        (major, _) => major.parse().ok()?,
+    };
+    Some((major, version.to_owned()))
+}
+/// Runs `<java> -version` and reports the major version it prints.
+fn java_version(program: &hearth_auth::JavaProgram) -> Result<(u32, String), String> {
+    let name = match program {
+        hearth_auth::JavaProgram::OnPath(name) => std::ffi::OsStr::new(name),
+        hearth_auth::JavaProgram::File(path) => path.as_os_str(),
+    };
+    let mut command = std::process::Command::new(name);
+    command
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // A windowed launcher must not flash a console window for the check.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| spawn_problem(program, &e).to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not answer \"java -version\" within 10 seconds.",
+                    program.display()
+                ));
+            }
+            Err(e) => return Err(spawn_problem(program, &e).to_string()),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| spawn_problem(program, &e).to_string())?;
+    let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stdout));
+    parse_java_version(&text).ok_or_else(|| {
+        format!(
+            "{} did not report a Java version. Point this setting at a Java executable.",
+            program.display()
+        )
+    })
+}
+fn check_sign_in(env: &hearth_auth::SignInEnv) -> Result<String, String> {
+    if env.client_id.is_empty() {
+        return Err(hearth_auth::CLIENT_ID_MISSING.into());
+    }
+    if !is_guid(&env.client_id) {
+        return Err(format!(
+            "\"{}\" is not an Application (client) ID. It is a 36-character GUID such as 00000000-0000-0000-0000-000000000000.",
+            env.client_id
+        ));
+    }
+    let command = env.helper.clone().map_err(|e| e.to_string())?;
+    command.check().map_err(|e| e.to_string())?;
+    let (major, version) = java_version(&command.java)?;
+    if major < 17 {
+        return Err(format!(
+            "The sign-in helper needs Java 17 or newer; {} is Java {version}.",
+            command.java.display()
+        ));
+    }
+    let jar = std::fs::File::open(&command.jar)
+        .map_err(|_| format!("{} could not be opened.", command.jar.display()))?;
+    let len = jar
+        .metadata()
+        .map_err(|_| format!("{} could not be read.", command.jar.display()))?
+        .len();
+    let mut reader = std::io::BufReader::new(jar);
+    let mut head = [0u8; 4];
+    let mut tail = vec![0u8; 256 * 1024];
+    let tail_len = len.min(tail.len() as u64) as usize;
+    std::io::Read::read_exact(&mut reader, &mut head)
+        .map_err(|_| format!("{} is too small to be a jar file.", command.jar.display()))?;
+    if len > head.len() as u64 {
+        use std::io::{Seek, SeekFrom};
+        reader
+            .seek(SeekFrom::End(-(tail_len as i64)))
+            .and_then(|_| std::io::Read::read_exact(&mut reader, &mut tail[..tail_len]))
+            .map_err(|_| format!("{} could not be read.", command.jar.display()))?;
+    }
+    const HELPER: &[u8] = b"dev/hearth/AuthHelper.class";
+    if head != *b"PK\x03\x04" || !tail[..tail_len].windows(HELPER.len()).any(|w| w == HELPER) {
+        return Err(format!(
+            "{} is not Hearth's sign-in helper. Use the auth-helper.jar that came with Hearth.",
+            command.jar.display()
+        ));
+    }
+    Ok(format!(
+        "Sign-in is ready: Java {version} at {}, helper at {}.",
+        command.java.display(),
+        command.jar.display()
+    ))
+}
+fn check_prism(configured: &str, root: &Path) -> Result<String, String> {
+    let (file, accounts) = hearth_auth::prism_accounts(configured, root)?;
+    if accounts.accounts.is_empty() {
+        Ok(format!(
+            "{} has no Microsoft account to import.",
+            file.display()
+        ))
+    } else {
+        Ok(format!(
+            "Found {} Microsoft account(s) in {}.",
+            accounts.accounts.len(),
+            file.display()
+        ))
+    }
+}
+fn check_game_java(configured: &str) -> Result<String, String> {
+    let value = hearth_auth::paths::clean(configured);
+    if value.is_empty() {
+        return Ok("No Java path is set. Hearth downloads the runtime each version needs.".into());
+    }
+    let path = PathBuf::from(value);
+    if !path.is_file() {
+        return Err(format!(
+            "{} is not a file. Enter the full path of the java executable, or clear the field.",
+            path.display()
+        ));
+    }
+    let (major, version) = java_version(&hearth_auth::JavaProgram::File(path.clone()))?;
+    Ok(format!(
+        "{} is Java {version} (major {major}). Minecraft needs the major version its metadata asks for.",
+        path.display()
+    ))
+}
+pub fn run() -> eframe::Result {
+    let started = Instant::now();
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::from_default_env()
+                .add_directive(tracing::Level::INFO.into()),
+        )
+        .init();
+    let trace = std::env::args().any(|a| a == "--trace-startup");
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Hearth · Your worlds live here")
+            .with_inner_size([1100., 760.])
+            .with_min_inner_size([850., 620.])
+            .with_visible(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Hearth",
+        options,
+        Box::new(move |cc| Ok(Box::new(Hearth::new(cc, started, trace)))),
+    )
+}
