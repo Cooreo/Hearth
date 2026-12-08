@@ -10,6 +10,7 @@ on:
         required: false
 permissions:
   contents: read
+  checks: write
 jobs:
   installer:
     runs-on: windows-latest
@@ -96,15 +97,24 @@ jobs:
       - name: Test silent installation, launch and removal
         shell: pwsh
         run: |
+          # Every stage is appended to diagnostics.txt, which the next step publishes
+          # as a check run so a failure can be read without downloading logs.
+          function Note([string]$text) { $text | Add-Content diagnostics.txt }
           $setup = (Get-ChildItem installer-output/*.exe | Select-Object -First 1).FullName
           $destination = Join-Path $env:RUNNER_TEMP 'Hearth-install-test'
           if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+          Note "installer: $setup"
           $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$destination`"" -Wait -PassThru
+          Note "install exit code: $($process.ExitCode)"
           if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
+          Get-ChildItem $destination -Recurse -Force | ForEach-Object { $_.FullName } | Add-Content diagnostics.txt
           foreach ($file in @('hearth.exe','auth-helper.jar','lib','unins000.exe')) {
-            if (!(Test-Path (Join-Path $destination $file))) { throw "Missing installed file: $file" }
+            $present = Test-Path (Join-Path $destination $file)
+            Note "installed $file = $present"
+            if (!$present) { throw "Missing installed file: $file" }
           }
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Hearth\Hearth.lnk'
+          Note "shortcut exists: $(Test-Path $shortcut)"
           if (!(Test-Path $shortcut)) { throw 'Start menu shortcut was not created' }
           $shell = New-Object -ComObject WScript.Shell
           $link = $shell.CreateShortcut($shortcut)
@@ -113,7 +123,9 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'hearth-smoke.out'
           $err = Join-Path $env:RUNNER_TEMP 'hearth-smoke.err'
           $launch = Start-Process (Join-Path $destination 'hearth.exe') -ArgumentList '--smoke-test','--trace-startup' -WorkingDirectory $destination -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-          if (-not $launch.WaitForExit(120000)) {
+          $exited = $launch.WaitForExit(120000)
+          Note "launch exited within 120 s: $exited"
+          if (-not $exited) {
             $launch.Kill()
             throw 'Launch check timed out'
           }
@@ -124,15 +136,28 @@ jobs:
           '```text' | Add-Content $env:GITHUB_STEP_SUMMARY
           $output | Add-Content $env:GITHUB_STEP_SUMMARY
           '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Note "launch exit code: $($launch.ExitCode)"
+          Note 'launch output:'
+          $output | Add-Content diagnostics.txt
           if ($launch.ExitCode -ne 0) { throw "Installed launcher failed to start: exit $($launch.ExitCode)" }
           if (($output -join "`n") -notmatch 'first_frame_submitted') { throw 'Installed launcher did not report a first frame' }
           $process = Start-Process (Join-Path $destination 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          Note "uninstall exit code: $($process.ExitCode)"
           if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
           if (Test-Path $destination) {
             $left = Get-ChildItem $destination -Recurse -Force
+            Note "files left after uninstall: $($left.FullName -join ', ')"
             if ($left) { throw "Uninstall left files behind: $($left.FullName -join ', ')" }
           }
           if (Test-Path $shortcut) { throw 'Uninstall left the Start menu shortcut behind' }
+          Note 'silent install, launch and uninstall passed'
+      - name: Publish installer diagnostics
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: installer
+        run: python3 scripts/ci_report.py
       - name: Write checksum
         shell: pwsh
         run: |

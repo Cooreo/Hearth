@@ -3445,3 +3445,190 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| Ok(Box::new(Hearth::new(cc, started, trace)))),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearth_auth::Session;
+
+    fn app(name: &str) -> Hearth {
+        let root = std::env::temp_dir().join(format!("hearth-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Hearth::new_in(egui::Context::default(), root, Instant::now(), false)
+    }
+
+    fn session(owned: bool, expires_at: u64, source: &str) -> Session {
+        Session {
+            name: "Tester".into(),
+            uuid: "0123456789abcdef0123456789abcdef".into(),
+            access_token: "token".into(),
+            expires_at,
+            owned,
+            source: source.into(),
+            raw: serde_json::json!({}),
+        }
+    }
+
+    fn entry(id: &str, kind: &str) -> VersionEntry {
+        VersionEntry {
+            id: id.into(),
+            kind: kind.into(),
+            url: "https://example.invalid/v.json".into(),
+            sha1: "0".repeat(40),
+        }
+    }
+
+    #[test]
+    fn empty_search_matches_everything() {
+        assert!(contains_ignore_case("1.21.4", ""));
+        assert!(contains_ignore_case("1.21.4", "21"));
+        assert!(contains_ignore_case("1.21.4", "21.4"));
+        assert!(contains_ignore_case("1.21.4", "1.21.4"));
+        assert!(contains_ignore_case("25w02a", "25W02A"));
+        assert!(!contains_ignore_case("1.21.4", "1.20"));
+        assert!(!contains_ignore_case("1.2", "1.21"));
+    }
+
+    #[test]
+    fn java_versions_are_parsed() {
+        assert_eq!(
+            parse_java_version("openjdk version \"17.0.9\" 2023-10-17"),
+            Some((17, "17.0.9".into()))
+        );
+        assert_eq!(
+            parse_java_version("java version \"1.8.0_392\""),
+            Some((8, "1.8.0_392".into()))
+        );
+        assert_eq!(
+            parse_java_version("openjdk version \"25-ea\" 2025-09-16"),
+            Some((25, "25-ea".into()))
+        );
+        assert_eq!(parse_java_version("openjdk 21.0.1 2023-10-17"), None);
+        assert_eq!(parse_java_version("not java"), None);
+    }
+
+    #[test]
+    fn client_ids_must_be_guids() {
+        assert!(is_guid("00000000-0000-0000-0000-000000000000"));
+        assert!(is_guid("3f2a9c1d-4e5b-6a70-8192-a3b4c5d6e7f8"));
+        assert!(!is_guid("00000000000000000000000000000000"));
+        assert!(!is_guid("00000000-0000-0000-0000-00000000000g"));
+        assert!(!is_guid("00000000-0000-0000-0000-000000000000-"));
+        assert!(!is_guid(""));
+    }
+
+    #[test]
+    fn launch_is_blocked_until_everything_is_ready() {
+        let mut h = app("blocker");
+        // A new installation starts with one instance that has no version.
+        assert_eq!(h.blocker(), Some(("Choose a version first", VERSIONS)));
+
+        h.settings.instances.clear();
+        h.settings.selected.clear();
+        assert_eq!(h.blocker(), Some(("Create an instance first", HOME)));
+
+        h.settings.instances.push(Instance {
+            id: "a".into(),
+            name: "A".into(),
+            ..Instance::default()
+        });
+        h.settings.selected = "a".into();
+        assert_eq!(h.blocker(), Some(("Choose a version first", VERSIONS)));
+
+        h.settings.instances[0].version = "1.21.4".into();
+        assert_eq!(
+            h.blocker(),
+            Some(("The version list has not loaded yet", VERSIONS))
+        );
+
+        h.manifest.versions = vec![entry("1.20.1", "release")];
+        assert_eq!(
+            h.blocker(),
+            Some(("Choose a version from the official list", VERSIONS))
+        );
+
+        h.manifest.versions.push(entry("1.21.4", "release"));
+        assert_eq!(h.blocker(), Some(("Connect an account first", ACCOUNTS)));
+
+        let now = hearth_auth::now();
+        h.accounts = vec![session(true, now - 10, "hearth")];
+        assert_eq!(h.blocker(), Some(("Reconnect your account", ACCOUNTS)));
+
+        h.accounts = vec![session(true, now + 3600, "mock")];
+        assert_eq!(
+            h.blocker(),
+            Some(("Connect a real account that owns Minecraft", ACCOUNTS))
+        );
+
+        h.accounts = vec![session(false, now + 3600, "hearth")];
+        assert_eq!(h.blocker(), Some(("Reconnect your account", ACCOUNTS)));
+
+        h.accounts = vec![session(true, now + 3600, "hearth")];
+        assert_eq!(h.blocker(), None);
+    }
+
+    #[test]
+    fn only_the_selected_instance_decides() {
+        let mut h = app("selection");
+        h.settings.instances = vec![
+            Instance {
+                id: "a".into(),
+                name: "A".into(),
+                version: "1.21.4".into(),
+                ..Instance::default()
+            },
+            Instance {
+                id: "b".into(),
+                name: "B".into(),
+                ..Instance::default()
+            },
+        ];
+        h.settings.selected = "b".into();
+        assert_eq!(h.blocker(), Some(("Choose a version first", VERSIONS)));
+        h.settings.selected = "a".into();
+        assert_eq!(
+            h.blocker(),
+            Some(("The version list has not loaded yet", VERSIONS))
+        );
+    }
+
+    #[test]
+    fn installed_versions_need_the_marker_file() {
+        let root =
+            std::env::temp_dir().join(format!("hearth-tests-{}-versions", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("versions").join("1.21.4")).unwrap();
+        std::fs::create_dir_all(root.join("versions").join("1.20.1")).unwrap();
+        std::fs::write(
+            root.join("versions").join("1.21.4").join("installed.json"),
+            "{}",
+        )
+        .unwrap();
+        let found = installed_versions(&root);
+        assert!(found.contains("1.21.4"));
+        assert!(!found.contains("1.20.1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_java_path_is_reported() {
+        let error = check_game_java("/definitely/not/java").unwrap_err();
+        assert!(error.contains("is not a file"), "{error}");
+        assert!(check_game_java("").is_ok());
+    }
+
+    #[test]
+    fn sign_in_needs_a_client_id() {
+        let root = std::env::temp_dir().join(format!("hearth-tests-{}-signin", std::process::id()));
+        let env = hearth_auth::SignInEnv::new("", "", "", &root);
+        let error = check_sign_in(&env).unwrap_err();
+        assert!(error.contains("MSA Client ID"), "{error}");
+        let env = hearth_auth::SignInEnv::new("", "", "not-a-guid", &root);
+        assert!(
+            check_sign_in(&env)
+                .unwrap_err()
+                .contains("Application (client) ID")
+        );
+    }
+}
