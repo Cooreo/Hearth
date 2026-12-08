@@ -220,4 +220,9 @@ jobs:
 
           Uninstalling intentionally preserves worlds, settings and OS-keychain accounts.
           EOF
-          gh release create "$tag" ./*.exe ./*.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Hearth $version" --notes-file release-notes.md
+          # A tag with a suffix, such as v0.1.0-preview.2, is published as a prerelease.
+          flags=()
+          case "$tag" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$tag" ./*.exe ./*.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Hearth $version" --notes-file release-notes.md "${flags[@]}"
