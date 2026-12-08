@@ -3619,6 +3619,31 @@ mod tests {
     }
 
     #[test]
+    fn reduce_motion_is_applied_at_startup() {
+        let base = std::env::temp_dir().join(format!("hearth-tests-{}-motion", std::process::id()));
+        let off = base.join("off");
+        let on = base.join("on");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&off).unwrap();
+        std::fs::create_dir_all(&on).unwrap();
+        std::fs::write(on.join("settings.json"), r#"{"reduce_motion":true}"#).unwrap();
+
+        let ctx = egui::Context::default();
+        let _ = Hearth::new_in(ctx.clone(), off, Instant::now(), false);
+        let style = ctx.style();
+        assert!(style.animation_time > 0., "{}", style.animation_time);
+        assert!(style.scroll_animation.points_per_second.is_finite());
+
+        let ctx = egui::Context::default();
+        let _ = Hearth::new_in(ctx.clone(), on, Instant::now(), false);
+        let style = ctx.style();
+        assert_eq!(style.animation_time, 0.);
+        assert!(style.scroll_animation.points_per_second.is_infinite());
+        assert_eq!(style.scroll_animation.duration.min, 0.);
+        assert_eq!(style.scroll_animation.duration.max, 0.);
+    }
+
+    #[test]
     fn sign_in_needs_a_client_id() {
         let root = std::env::temp_dir().join(format!("hearth-tests-{}-signin", std::process::id()));
         let env = hearth_auth::SignInEnv::new("", "", "", &root);
