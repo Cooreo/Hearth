@@ -33,6 +33,23 @@ const ACCENTS: [[u8; 3]; 4] = [
 const LOADING_VERSIONS: &str = "Loading the official version list…";
 const PICKER_OPEN: &str = "A file picker is already open";
 
+// Records layout rects for the headless layout tests. A no-op outside tests.
+#[cfg(test)]
+thread_local! {
+    static LAYOUT_PROBE: std::cell::RefCell<Vec<(&'static str, Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(not(test))]
+fn probe(_tag: &'static str, _rect: Rect) {}
+#[cfg(test)]
+fn probe(tag: &'static str, rect: Rect) {
+    LAYOUT_PROBE.with(|p| p.borrow_mut().push((tag, rect)));
+}
+#[cfg(test)]
+fn take_probe() -> Vec<(&'static str, Rect)> {
+    LAYOUT_PROBE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 const HOME: usize = 0;
 const VERSIONS: usize = 1;
 const ACCOUNTS: usize = 2;
@@ -801,7 +818,10 @@ impl Hearth {
                     .size(12.),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action(
+                // Keep the button inset from the right edge so it is never
+                // flush with (or clipped by) the scroll area's edge.
+                ui.add_space(12.);
+                let new_instance = action(
                     ui,
                     accent,
                     Tone::Primary,
@@ -809,36 +829,44 @@ impl Hearth {
                     "New instance",
                     true,
                     "",
-                )
-                .clicked()
-                {
+                );
+                probe("new_instance", new_instance.rect);
+                if new_instance.clicked() {
                     self.open_new_instance(ctx);
                 }
             });
         });
         ui.add_space(10.);
         let items = self.settings.instances.clone();
-        ui.horizontal_wrapped(|ui| {
-            for i in &items {
-                let selected = i.id == self.settings.selected;
-                let detail = if i.version.is_empty() {
-                    "No version chosen".to_owned()
-                } else {
-                    format!(
-                        "{} · {} · {} GB RAM",
-                        loader_label(&i.loader),
-                        i.version,
-                        i.ram_mb / 1024
-                    )
-                };
-                let response =
-                    egui::Frame::new()
+        // Top-aligned wrapping row: `horizontal_wrapped` centres each card
+        // vertically in its row, so a shorter card sits lower than its
+        // neighbour. With Align::Min every card in a row shares the row's
+        // top edge, whatever its height and however the row was reached.
+        ui.with_layout(
+            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+            |ui| {
+                for i in &items {
+                    let selected = i.id == self.settings.selected;
+                    let detail = if i.version.is_empty() {
+                        "No version chosen".to_owned()
+                    } else {
+                        format!(
+                            "{} · {} · {} GB RAM",
+                            loader_label(&i.loader),
+                            i.version,
+                            i.ram_mb / 1024
+                        )
+                    };
+                    let response = egui::Frame::new()
                         .fill(if selected { SELECTED } else { PANEL })
                         .stroke(Stroke::new(1.0_f32, if selected { accent } else { LINE }))
                         .corner_radius(10)
                         .inner_margin(14.)
                         .show(ui, |ui| {
                             ui.set_width(232_f32.min(ui.available_width() - 28.));
+                            // Same minimum height for every card, so a row of
+                            // cards also lines up at the bottom.
+                            ui.set_min_height(48.);
                             ui.horizontal(|ui| {
                                 let (r, _) =
                                     ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
@@ -859,19 +887,21 @@ impl Hearth {
                         })
                         .response
                         .interact(egui::Sense::click());
-                if response.clicked() {
-                    self.settings.selected = i.id.clone();
-                    self.persist();
-                } else if response.hovered() && !selected {
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        10.,
-                        Stroke::new(1_f32, MUTED),
-                        egui::StrokeKind::Inside,
-                    );
+                    probe("card", response.rect);
+                    if response.clicked() {
+                        self.settings.selected = i.id.clone();
+                        self.persist();
+                    } else if response.hovered() && !selected {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            10.,
+                            Stroke::new(1_f32, MUTED),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
-            }
-        });
+            },
+        );
         ui.add_space(8.);
         let has = self.selected().is_some();
         let free = has && !self.busy && !self.game;
@@ -921,7 +951,8 @@ impl Hearth {
                 self.instance_action(InstanceAction::Export, ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action(
+                ui.add_space(12.);
+                let delete = action(
                     ui,
                     accent,
                     Tone::Danger,
@@ -929,9 +960,9 @@ impl Hearth {
                     "Delete",
                     free,
                     busy_hint,
-                )
-                .clicked()
-                {
+                );
+                probe("delete", delete.rect);
+                if delete.clicked() {
                     self.delete_candidate = self.selected().cloned();
                 }
             });
@@ -1913,15 +1944,17 @@ impl Hearth {
     fn launch_bar(&mut self, ctx: &egui::Context) {
         let accent = self.accent();
         let blocker = self.blocker();
+        // Side margins match the page margin (28) on both sides.
         egui::TopBottomPanel::bottom("launch_bar")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
+                    .inner_margin(egui::Margin::symmetric(28, 12)),
             )
             .show(ctx, |ui| {
                 let (track, _) = ui
                     .allocate_exact_size(Vec2::new(ui.available_width(), 3.), egui::Sense::hover());
+                probe("play_track", track);
                 let p = ui.painter();
                 p.rect_filled(track, 1.5, LINE);
                 if self.busy {
@@ -1944,7 +1977,7 @@ impl Hearth {
                     } else {
                         blocker.map(|(reason, _)| reason).unwrap_or("")
                     };
-                    if (Action {
+                    let play = Action {
                         tone: Tone::Primary,
                         icon: Some(Icon::Play),
                         label: if self.game {
@@ -1957,10 +1990,10 @@ impl Hearth {
                         enabled: playable,
                         hint,
                         min_size: Vec2::new(168., 46.),
-                    })
-                    .show(ui, accent)
-                    .clicked()
-                    {
+                    }
+                    .show(ui, accent);
+                    probe("play", play.rect);
+                    if play.clicked() {
                         self.launch(ctx);
                     }
                     ui.add_space(14.);
@@ -4109,6 +4142,117 @@ mod tests {
         assert_eq!(loader_label("vanilla"), "Vanilla");
         assert_eq!(loader_label(""), "Vanilla");
         assert_eq!(next_world_name(&[]), "World 1");
+    }
+
+    fn layout_app(name: &str) -> (Hearth, egui::Context) {
+        let root = std::env::temp_dir().join(format!("hearth-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let mut h = Hearth::new_in(ctx.clone(), root, Instant::now(), false);
+        h.settings.instances = vec![
+            Instance {
+                id: "a".into(),
+                name: "World 1".into(),
+                version: "1.21.4".into(),
+                ..Instance::default()
+            },
+            Instance {
+                id: "world-2".into(),
+                name: "World 2".into(),
+                ..Instance::default()
+            },
+        ];
+        h.settings.selected = "a".into();
+        h.manifest.versions = vec![entry("1.21.4", "release")];
+        (h, ctx)
+    }
+
+    /// Runs several frames (so scroll-bar and widget animations settle) and
+    /// returns the layout probes recorded on the last frame.
+    fn run_ui(
+        h: &mut Hearth,
+        ctx: &egui::Context,
+        width: f32,
+        height: f32,
+        ppp: f32,
+    ) -> Vec<(&'static str, Rect)> {
+        let mut last = Vec::new();
+        for frame in 0..6 {
+            let mut viewports = egui::ViewportIdMap::default();
+            let _ = viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(ppp),
+                    ..Default::default()
+                },
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                viewports,
+                time: Some(frame as f64 * 0.1),
+                predicted_dt: 0.1,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| h.ui(ctx));
+            last = take_probe();
+        }
+        last
+    }
+
+    #[test]
+    fn home_layout_is_aligned_at_common_sizes() {
+        for (width, height, ppp) in [(1100., 760., 1.), (850., 620., 1.), (1100., 760., 2.)] {
+            let (mut h, ctx) = layout_app("layout");
+            let rects = run_ui(&mut h, &ctx, width, height, ppp);
+            let get = |tag: &str| -> Vec<Rect> {
+                rects
+                    .iter()
+                    .filter(|(t, _)| *t == tag)
+                    .map(|(_, r)| *r)
+                    .collect()
+            };
+            let cards = get("card");
+            assert_eq!(cards.len(), 2, "{width}x{height}@{ppp}: {rects:?}");
+            // Cards in a row share the same top edge.
+            assert!(
+                (cards[0].top() - cards[1].top()).abs() < 0.6,
+                "{width}x{height}@{ppp}: card tops {} vs {}",
+                cards[0].top(),
+                cards[1].top()
+            );
+            for tag in ["new_instance", "delete"] {
+                let found = get(tag);
+                assert_eq!(found.len(), 1, "{tag} at {width}x{height}@{ppp}: {rects:?}");
+                let r = found[0];
+                assert!(
+                    r.min.x >= 0. && r.max.x <= width + 0.6,
+                    "{tag} {r:?} escapes the {width}x{height}@{ppp} window"
+                );
+                assert!(
+                    r.max.y <= height + 0.6,
+                    "{tag} {r:?} escapes the {width}x{height}@{ppp} window"
+                );
+            }
+            let track = get("play_track");
+            let play = get("play");
+            assert_eq!(track.len(), 1, "{width}x{height}@{ppp}: {rects:?}");
+            assert_eq!(play.len(), 1, "{width}x{height}@{ppp}: {rects:?}");
+            // Equal left and right padding in the play bar, with the button
+            // flush with the track's right edge.
+            let left_pad = track[0].min.x;
+            let right_pad = width - track[0].max.x;
+            assert!(
+                (left_pad - right_pad).abs() < 0.6,
+                "{width}x{height}@{ppp}: play-bar padding {left_pad} vs {right_pad}"
+            );
+            assert!(
+                (play[0].max.x - track[0].max.x).abs() < 0.6,
+                "{width}x{height}@{ppp}: play right edge {} vs track {}",
+                play[0].max.x,
+                track[0].max.x
+            );
+        }
     }
 
     #[test]
