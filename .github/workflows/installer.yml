@@ -1,0 +1,228 @@
+name: Windows installer
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to package (default: the ref that triggered this run)'
+        required: false
+permissions:
+  contents: read
+  checks: write
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Build launcher and sign-in helper
+        shell: pwsh
+        run: |
+          cargo build --release -p hearth --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
+          gradle -p helper installDist
+          if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
+      # Written to the job summary so a packaging failure can be diagnosed from the
+      # run page without downloading logs.
+      - name: Inspect build output
+        shell: pwsh
+        run: |
+          'Helper bundle:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          if (Test-Path -LiteralPath 'helper/build/bundle') {
+            Get-ChildItem -LiteralPath 'helper/build/bundle' -Recurse | ForEach-Object { $_.FullName } | Add-Content $env:GITHUB_STEP_SUMMARY
+          } else {
+            'helper/build/bundle is missing' | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+          'Sources:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($file in @('target/release/hearth.exe','helper/build/bundle/auth-helper.jar','helper/build/bundle/lib','helper/licenses','README.md','LICENSE','THIRD_PARTY.md')) {
+            "$file = $(Test-Path -LiteralPath $file)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Assemble installer payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Copy-File([string]$source, [string]$destination) {
+            if (!(Test-Path -LiteralPath $source)) { throw "Missing build output: $source" }
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+          }
+          if (Test-Path -LiteralPath 'dist') { Remove-Item -LiteralPath 'dist' -Recurse -Force }
+          New-Item -ItemType Directory -Force 'dist' | Out-Null
+          Copy-File 'target/release/hearth.exe' 'dist/hearth.exe'
+          Copy-File 'helper/build/bundle/auth-helper.jar' 'dist/auth-helper.jar'
+          foreach ($folder in @('helper/build/bundle/lib','helper/licenses')) {
+            if (!(Test-Path -LiteralPath $folder)) { throw "Missing build output: $folder" }
+            $name = Split-Path -Leaf $folder
+            New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+            Copy-Item -Path "$folder/*" -Destination "dist/$name" -Recurse -Force
+          }
+          foreach ($file in @('README.md','LICENSE','THIRD_PARTY.md')) {
+            Copy-File $file "dist/$file"
+          }
+          foreach ($file in @('dist/hearth.exe','dist/auth-helper.jar','dist/lib')) {
+            if (!(Test-Path -LiteralPath $file)) { throw "Missing payload component: $file" }
+          }
+          'Installer payload:' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem -LiteralPath 'dist' -Recurse | ForEach-Object { $_.FullName } | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Build per-user installer
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            $match = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+            $version = $match.Matches.Groups[1].Value
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+') { throw "Unexpected version: $version" }
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          & $compiler "/DAppVersion=$version" packaging/windows/hearth.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+      - name: Test silent installation, launch and removal
+        shell: pwsh
+        run: |
+          # Every stage is appended to diagnostics.txt, which the next step publishes
+          # as a check run so a failure can be read without downloading logs.
+          function Note([string]$text) { $text | Add-Content diagnostics.txt }
+          $setup = (Get-ChildItem installer-output/*.exe | Select-Object -First 1).FullName
+          $destination = Join-Path $env:RUNNER_TEMP 'Hearth-install-test'
+          if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+          Note "installer: $setup"
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$destination`"" -Wait -PassThru
+          Note "install exit code: $($process.ExitCode)"
+          if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
+          Get-ChildItem $destination -Recurse -Force | ForEach-Object { $_.FullName } | Add-Content diagnostics.txt
+          foreach ($file in @('hearth.exe','auth-helper.jar','lib','unins000.exe')) {
+            $present = Test-Path (Join-Path $destination $file)
+            Note "installed $file = $present"
+            if (!$present) { throw "Missing installed file: $file" }
+          }
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Hearth\Hearth.lnk'
+          Note "shortcut exists: $(Test-Path $shortcut)"
+          if (!(Test-Path $shortcut)) { throw 'Start menu shortcut was not created' }
+          $shell = New-Object -ComObject WScript.Shell
+          $link = $shell.CreateShortcut($shortcut)
+          "Shortcut target: $($link.TargetPath)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "Shortcut working directory: $($link.WorkingDirectory)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          $out = Join-Path $env:RUNNER_TEMP 'hearth-smoke.out'
+          $err = Join-Path $env:RUNNER_TEMP 'hearth-smoke.err'
+          $launch = Start-Process (Join-Path $destination 'hearth.exe') -ArgumentList '--smoke-test','--trace-startup' -WorkingDirectory $destination -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          $exited = $launch.WaitForExit(120000)
+          Note "launch exited within 120 s: $exited"
+          if (-not $exited) {
+            $launch.Kill()
+            throw 'Launch check timed out'
+          }
+          $output = @()
+          if (Test-Path $out) { $output += Get-Content $out }
+          if (Test-Path $err) { $output += Get-Content $err }
+          "Launch check exit code: $($launch.ExitCode)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          '```text' | Add-Content $env:GITHUB_STEP_SUMMARY
+          $output | Add-Content $env:GITHUB_STEP_SUMMARY
+          '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+          Note "launch exit code: $($launch.ExitCode)"
+          Note 'launch output:'
+          $output | Add-Content diagnostics.txt
+          $text = $output -join "`n"
+          if ($launch.ExitCode -ne 0) {
+            if ($text -notmatch 'requires opengl 2\.0\+') {
+              throw "Installed launcher failed to start: exit $($launch.ExitCode)"
+            }
+            # GitHub-hosted Windows runners have no GPU driver, so Windows offers
+            # only its OpenGL 1.1 fallback and no window can be created. This is
+            # the one launch failure that is recorded instead of failing the job.
+            Note 'launch check NOT verified: this runner has no OpenGL 2.0+'
+            $launchResult = 'launch check not verified (no OpenGL 2.0+ on this runner)'
+            'Launch check **not verified**: this runner has no OpenGL 2.0+, so the window cannot be created. Rendering the installed build has to be checked on a desktop with a graphics driver.' | Add-Content $env:GITHUB_STEP_SUMMARY
+          } elseif ($text -notmatch 'first_frame_submitted') {
+            throw 'Installed launcher did not report a first frame'
+          } else {
+            $launchResult = 'launch check passed'
+          }
+          $process = Start-Process (Join-Path $destination 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          Note "uninstall exit code: $($process.ExitCode)"
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
+          if (Test-Path $destination) {
+            $left = Get-ChildItem $destination -Recurse -Force
+            Note "files left after uninstall: $($left.FullName -join ', ')"
+            if ($left) { throw "Uninstall left files behind: $($left.FullName -join ', ')" }
+          }
+          if (Test-Path $shortcut) { throw 'Uninstall left the Start menu shortcut behind' }
+          Note "silent install and uninstall passed; $launchResult"
+          "Installer test result: silent install and uninstall passed; $launchResult." | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Publish installer diagnostics
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_KIND: installer
+        run: python3 scripts/ci_report.py
+      - name: Write checksum
+        shell: pwsh
+        run: |
+          Get-ChildItem installer-output/*.exe | ForEach-Object {
+            $hash = Get-FileHash $_.FullName -Algorithm SHA256
+            "$($hash.Hash.ToLower())  $($_.Name)" | Set-Content "$($_.FullName).sha256"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hearth-Windows-Installer
+          path: installer-output/
+  publish:
+    needs: installer
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Hearth-Windows-Installer
+          path: release-assets
+      - name: Verify checksum and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum --check *.sha256
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          cat > release-notes.md <<EOF
+          ## Hearth $version
+
+          Download **Hearth-Setup-$version-windows-x64.exe** below and run it. It installs per-user without administrator rights, includes the native launcher and the Java sign-in helper, and creates Start menu and optional desktop shortcuts. Silent installation, the installed file layout and silent uninstallation were tested in GitHub Actions on the commit this release was built from. The launch check could not run there, because GitHub-hosted Windows runners have no OpenGL 2.0+; starting the installed launcher has to be checked on a desktop with a graphics driver.
+
+          ### Setup requirements
+          - Windows 10/11 x64 and an OpenGL-capable graphics driver.
+          - Java 17+ and a personal MSA Client ID configured in Settings for standalone sign-in.
+          - A Microsoft account that owns Minecraft: Java Edition.
+
+          ### Important limitations
+          This installer is **not code-signed**: Windows SmartScreen may display an unknown-publisher warning. The SHA-256 checksum next to the installer is not a publisher identity guarantee.
+
+          Uninstalling intentionally preserves worlds, settings and OS-keychain accounts.
+          EOF
+          # A tag with a suffix, such as v0.1.0-preview.2, is published as a prerelease.
+          flags=()
+          case "$tag" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$tag" ./*.exe ./*.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Hearth $version" --notes-file release-notes.md "${flags[@]}"

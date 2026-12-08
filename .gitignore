@@ -2,6 +2,7 @@
 /dist/
 /helper/.gradle/
 /helper/build/
+/installer-output/
 *.log
 *.part
 .env
