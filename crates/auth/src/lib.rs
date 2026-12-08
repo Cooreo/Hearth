@@ -326,7 +326,8 @@ pub fn helper(
         JavaProgram::OnPath(name) => std::ffi::OsStr::new(name),
         JavaProgram::File(path) => path.as_os_str(),
     };
-    let mut child = Command::new(program)
+    let mut process = Command::new(program);
+    process
         .arg("-jar")
         .arg(&command.jar)
         // The helper must not inherit the launcher's working directory: that
@@ -334,9 +335,14 @@ pub fn helper(
         .current_dir(&command.working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| command.spawn_error(&e))?;
+        .stderr(Stdio::null());
+    // A windowed launcher must not flash a console window for the helper.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(0x0800_0000);
+    }
+    let mut child = process.spawn().map_err(|e| command.spawn_error(&e))?;
     let result = (|| -> Result<Session> {
         let mut stdin = child.stdin.take().context("Helper stdin unavailable")?;
         // The child may stall before reading stdin. Never let a pipe write bypass

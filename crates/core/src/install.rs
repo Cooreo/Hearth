@@ -265,10 +265,15 @@ pub fn java(
     Ok(path)
 }
 fn validate_java(path: &Path, major: u32) -> Result<()> {
-    let output = std::process::Command::new(path)
-        .arg("-version")
-        .output()
-        .context("Cannot run Java")?;
+    let mut command = std::process::Command::new(path);
+    command.arg("-version");
+    // A windowed launcher must not flash a console window for the check.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().context("Cannot run Java")?;
     anyhow::ensure!(output.status.success(), "Java failed to start");
     let text = String::from_utf8_lossy(&output.stderr);
     let number = text
