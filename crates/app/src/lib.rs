@@ -1960,7 +1960,7 @@ impl Hearth {
         if let Some(i) = self.delete_candidate.clone() {
             let mut confirm = false;
             let response = egui::Modal::new(egui::Id::new("delete_instance"))
-                .frame(frame.clone())
+                .frame(frame)
                 .backdrop_color(Color32::from_black_alpha(150))
                 .show(ctx, |ui| {
                     ui.set_max_width(440.);
