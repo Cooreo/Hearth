@@ -4,7 +4,7 @@ pub use eframe::egui;
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use hearth_core::{Instance, Manifest, Settings, VersionEntry};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -161,6 +161,9 @@ pub struct Hearth {
     launch_stage: String,
     game_since: Option<Instant>,
     game_instance: Option<String>,
+    worlds_for: Option<String>,
+    world_list: Vec<hearth_core::instance::World>,
+    icon_textures: HashMap<PathBuf, egui::TextureHandle>,
     progress: f32,
     logs: std::collections::VecDeque<String>,
     device: Option<(String, String)>,
@@ -242,6 +245,9 @@ impl Hearth {
             launch_stage: String::new(),
             game_since: None,
             game_instance: None,
+            worlds_for: None,
+            world_list: Vec::new(),
+            icon_textures: HashMap::new(),
             progress: 0.,
             logs: Default::default(),
             device: None,
@@ -638,6 +644,163 @@ impl Hearth {
         }
     }
     fn launch(&mut self, ctx: &egui::Context) {
+        self.launch_with(ctx, None);
+    }
+    /// Opens the world list for an instance, scanning its saves folder.
+    fn open_worlds(&mut self, instance_id: &str) {
+        self.worlds_for = Some(instance_id.to_owned());
+        self.refresh_worlds();
+    }
+    fn refresh_worlds(&mut self) {
+        let Some(id) = self.worlds_for.clone() else {
+            return;
+        };
+        match hearth_core::instance::list_worlds(&self.root, &id) {
+            Ok(worlds) => self.world_list = worlds,
+            Err(e) => {
+                self.world_list.clear();
+                self.status_error = true;
+                self.status = format!("{e:#}");
+            }
+        }
+    }
+    /// Launches the game straight into a world on versions that support
+    /// quick play; older versions are told to use Play instead.
+    fn open_world(&mut self, ctx: &egui::Context, world: &hearth_core::instance::World) {
+        if !world.path.join("level.dat").is_file() {
+            self.status_error = true;
+            self.status = format!(
+                "The world '{}' is gone. The list has been refreshed.",
+                world.name
+            );
+            self.refresh_worlds();
+            return;
+        }
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            return;
+        };
+        if mc_at_least_1_20(&instance.version) {
+            self.launch_with(ctx, Some(world.name.clone()));
+        } else {
+            self.status_error = false;
+            self.status =
+                "This version can't open worlds directly. Press Play and choose the world.".into();
+        }
+    }
+    fn icon_texture(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.icon_textures.get(path) {
+            return Some(texture.clone());
+        }
+        let image = image::load_from_memory(&std::fs::read(path).ok()?).ok()?;
+        let image = image.to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        );
+        let texture = ctx.load_texture(
+            path.to_string_lossy().into_owned(),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        self.icon_textures
+            .insert(path.to_path_buf(), texture.clone());
+        Some(texture)
+    }
+    fn world_icon(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        world: &hearth_core::instance::World,
+    ) {
+        if let Some(path) = &world.icon
+            && let Some(texture) = self.icon_texture(ctx, path)
+        {
+            ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(Vec2::splat(64.)));
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.), egui::Sense::hover());
+        block(ui.painter(), rect, block_color(&world.name));
+        let initial = world
+            .name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .collect::<String>();
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional(26.),
+            TEXT,
+        );
+    }
+    fn worlds_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let accent = self.accent();
+        let Some(instance) = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| Some(&i.id) == self.worlds_for.as_ref())
+            .cloned()
+        else {
+            self.worlds_for = None;
+            return;
+        };
+        let subtitle = if instance.version.is_empty() {
+            format!("{} · No version chosen", loader_label(&instance.loader))
+        } else {
+            format!("{} · {}", loader_label(&instance.loader), instance.version)
+        };
+        Self::header(ui, "INSTANCE", &instance.name, &subtitle);
+        if action(ui, accent, Tone::Plain, None, "Back", true, "").clicked() {
+            self.worlds_for = None;
+            return;
+        }
+        ui.add_space(14.);
+        ui.heading(RichText::new("Worlds").size(20.));
+        ui.add_space(8.);
+        let worlds = self.world_list.clone();
+        if worlds.is_empty() {
+            ui.label(RichText::new("No worlds yet. Press Play to create one.").color(MUTED));
+            return;
+        }
+        for world in &worlds {
+            let response = egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .corner_radius(10)
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        self.world_icon(ui, ctx, world);
+                        ui.add_space(12.);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&world.name).size(16.).strong());
+                            ui.label(
+                                RichText::new(hearth_core::launch::format_date_time(
+                                    world.modified,
+                                ))
+                                .color(MUTED)
+                                .size(12.),
+                            );
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if response.clicked() {
+                self.open_world(ctx, world);
+            }
+        }
+    }
+    fn launch_with(&mut self, ctx: &egui::Context, quick_play: Option<String>) {
         if self.busy || self.game {
             return;
         }
@@ -665,6 +828,9 @@ impl Hearth {
         let root = self.root.clone();
         let java = self.settings.java.clone();
         let env = self.env();
+        let quick_args: Vec<String> = quick_play
+            .map(|w| vec!["--quickPlaySingleplayer".to_owned(), w])
+            .unwrap_or_default();
         self.busy = true;
         self.progress = 0.;
         self.game_exit = None;
@@ -730,6 +896,7 @@ impl Hearth {
                             uuid: &session.uuid,
                             token: &session.access_token,
                         },
+                        &quick_args,
                     )?;
                     send(&tx, &ctx, Message::Started(log_path));
                     for pipe in [
@@ -975,6 +1142,7 @@ impl Hearth {
                         self.settings.selected = i.id.clone();
                         self.persist();
                         response.request_focus();
+                        self.open_worlds(&i.id);
                     } else if response.hovered() && !selected {
                         ui.painter().rect_stroke(
                             response.rect,
@@ -2228,6 +2396,7 @@ impl Hearth {
                 ] {
                     if nav_item(ui, accent, glyph, label, self.screen == n).clicked() {
                         self.screen = n;
+                        self.worlds_for = None;
                     }
                     ui.add_space(4.);
                 }
@@ -2257,6 +2426,8 @@ impl Hearth {
             self.prism = None;
         } else if self.delete_offer.is_some() {
             self.delete_offer = None;
+        } else if self.worlds_for.is_some() {
+            self.worlds_for = None;
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2710,16 +2881,22 @@ impl Hearth {
         self.sidebar(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(28.))
-            .show(ctx, |ui| match self.screen {
-                HOME => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.home(ui, ctx));
+            .show(ctx, |ui| {
+                if self.worlds_for.is_some() {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.worlds_ui(ui, ctx));
+                } else {
+                    match self.screen {
+                        HOME => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.home(ui, ctx));
+                        }
+                        VERSIONS => self.versions(ui, ctx),
+                        ACCOUNTS => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.accounts_ui(ui, ctx));
+                        }
+                        CONSOLE => self.console(ui, ctx),
+                        _ => self.settings_ui(ui, ctx),
+                    }
                 }
-                VERSIONS => self.versions(ui, ctx),
-                ACCOUNTS => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.accounts_ui(ui, ctx));
-                }
-                CONSOLE => self.console(ui, ctx),
-                _ => self.settings_ui(ui, ctx),
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.close_top_dialog();
@@ -3863,6 +4040,31 @@ fn open_path(path: &Path) {
     }
     let _ = command.spawn();
 }
+/// Whether a Minecraft version supports `--quickPlaySingleplayer`
+/// (1.20 and newer). Dotted releases compare numerically; week-based
+/// snapshots like `24w14a` count as newer than any 1.x release.
+fn mc_at_least_1_20(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let Some(major) = parts
+        .next()
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    if major != 1 {
+        return major > 1;
+    }
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    minor >= 20
+}
 /// "Played 3 h 12 min" for a total play time, or "Never played" at zero.
 fn played_label(secs: u64) -> String {
     if secs == 0 {
@@ -4119,6 +4321,17 @@ mod tests {
         assert!(!contains_ignore_case("1.2", "1.21"));
     }
 
+    #[test]
+    fn quick_play_needs_1_20() {
+        assert!(mc_at_least_1_20("1.20"));
+        assert!(mc_at_least_1_20("1.20.1"));
+        assert!(mc_at_least_1_20("1.21.4"));
+        assert!(mc_at_least_1_20("24w14a"));
+        assert!(!mc_at_least_1_20("1.19.4"));
+        assert!(!mc_at_least_1_20("1.8.9"));
+        assert!(!mc_at_least_1_20(""));
+        assert!(!mc_at_least_1_20("snapshot"));
+    }
     #[test]
     fn play_time_is_labelled() {
         assert_eq!(played_label(0), "Never played");

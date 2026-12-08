@@ -1069,6 +1069,7 @@ dependencies = [
  "eframe",
  "hearth-auth",
  "hearth-core",
+ "image",
  "rfd",
  "serde",
  "serde_json",

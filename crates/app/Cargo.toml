@@ -16,3 +16,4 @@ tracing.workspace = true
 eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
