@@ -159,6 +159,8 @@ pub struct Hearth {
     game_log: Option<PathBuf>,
     game_exit: Option<i32>,
     launch_stage: String,
+    game_since: Option<Instant>,
+    game_instance: Option<String>,
     progress: f32,
     logs: std::collections::VecDeque<String>,
     device: Option<(String, String)>,
@@ -238,6 +240,8 @@ impl Hearth {
             game_log: None,
             game_exit: None,
             launch_stage: String::new(),
+            game_since: None,
+            game_instance: None,
             progress: 0.,
             logs: Default::default(),
             device: None,
@@ -613,6 +617,26 @@ impl Hearth {
             }
         }
     }
+    /// Adds the finished session's length to the launched instance's play
+    /// time. Called when the game exits (cleanly or crashing) and when a
+    /// launch fails after the process started.
+    fn record_play_time(&mut self) {
+        let Some(since) = self.game_since.take() else {
+            return;
+        };
+        let secs = since.elapsed().as_secs();
+        let id = self
+            .game_instance
+            .take()
+            .or_else(|| self.selected().map(|i| i.id.clone()));
+        if secs > 0
+            && let Some(id) = id
+            && let Some(instance) = self.settings.instances.iter_mut().find(|i| i.id == id)
+        {
+            instance.play_seconds = instance.play_seconds.saturating_add(secs);
+            self.persist();
+        }
+    }
     fn launch(&mut self, ctx: &egui::Context) {
         if self.busy || self.game {
             return;
@@ -645,6 +669,8 @@ impl Hearth {
         self.progress = 0.;
         self.game_exit = None;
         self.launch_stage = "Checking files…".into();
+        self.game_instance = Some(instance.id.clone());
+        self.game_since = None;
         self.status_error = false;
         self.status = self.launch_stage.clone();
         self.background(
@@ -867,6 +893,7 @@ impl Hearth {
         // vertically in its row, so a shorter card sits lower than its
         // neighbour. With Align::Min every card in a row shares the row's
         // top edge, whatever its height and however the row was reached.
+        let mut cards: Vec<egui::Response> = Vec::new();
         ui.with_layout(
             egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
             |ui| {
@@ -907,15 +934,25 @@ impl Hearth {
                                         ))
                                         .truncate(),
                                     );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(played_label(i.play_seconds))
+                                                .size(12.)
+                                                .color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
                             });
                         })
                         .response
                         .interact(egui::Sense::click());
                     probe("card", response.rect);
+                    cards.push(response.clone());
                     if response.clicked() {
                         self.settings.selected = i.id.clone();
                         self.persist();
+                        response.request_focus();
                     } else if response.hovered() && !selected {
                         ui.painter().rect_stroke(
                             response.rect,
@@ -927,6 +964,35 @@ impl Hearth {
                 }
             },
         );
+        // Arrow keys move focus (and selection) between the cards; Enter on
+        // the focused card presses Play for the selected instance.
+        let dialog_open = self.new_instance.is_some()
+            || self.change_version.is_some()
+            || self.delete_candidate.is_some()
+            || self.prism.is_some()
+            || self.delete_offer.is_some();
+        if !dialog_open && !items.is_empty() {
+            let forward = ctx.input(|i| i.key_pressed(egui::Key::ArrowRight))
+                || ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+            let back = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft))
+                || ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+            if forward || back {
+                let current = items
+                    .iter()
+                    .position(|i| i.id == self.settings.selected)
+                    .unwrap_or(0);
+                let next = next_card(current, items.len(), forward);
+                self.settings.selected = items[next].id.clone();
+                self.persist();
+                if let Some(card) = cards.get(next) {
+                    card.request_focus();
+                }
+            }
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter && cards.iter().any(|c| c.has_focus()) {
+                self.launch(ctx);
+            }
+        }
         ui.add_space(8.);
         let has = self.selected().is_some();
         let free = has && !self.busy && !self.game;
@@ -2142,6 +2208,20 @@ impl Hearth {
                 });
             });
     }
+    /// Closes the topmost open dialog, if any. Wired to the Esc key.
+    fn close_top_dialog(&mut self) {
+        if self.new_instance.is_some() {
+            self.new_instance = None;
+        } else if self.change_version.is_some() {
+            self.change_version = None;
+        } else if self.delete_candidate.is_some() {
+            self.delete_candidate = None;
+        } else if self.prism.is_some() {
+            self.prism = None;
+        } else if self.delete_offer.is_some() {
+            self.delete_offer = None;
+        }
+    }
     fn dialogs(&mut self, ctx: &egui::Context) {
         let accent = self.accent();
         let frame = egui::Frame::new()
@@ -2455,6 +2535,7 @@ impl Hearth {
                     self.status_error = false;
                 }
                 Message::Failure(s) => {
+                    self.record_play_time();
                     self.launch_stage.clear();
                     self.status = s;
                     self.status_error = true;
@@ -2530,6 +2611,7 @@ impl Hearth {
                 Message::Started(log_path) => {
                     self.game = true;
                     self.busy = false;
+                    self.game_since = Some(Instant::now());
                     self.game_log = Some(log_path);
                     self.game_exit = None;
                     self.launch_stage = "Game running".into();
@@ -2539,6 +2621,8 @@ impl Hearth {
                 }
                 Message::Exited(code) => {
                     self.game = false;
+                    self.record_play_time();
+                    self.game_instance = None;
                     self.launch_stage.clear();
                     self.game_exit = Some(code);
                     self.status_error = code != 0;
@@ -2600,6 +2684,9 @@ impl Hearth {
                 CONSOLE => self.console(ui, ctx),
                 _ => self.settings_ui(ui, ctx),
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_top_dialog();
+        }
         self.dialogs(ctx);
         if self.first {
             self.first = false;
@@ -3739,6 +3826,30 @@ fn open_path(path: &Path) {
     }
     let _ = command.spawn();
 }
+/// "Played 3 h 12 min" for a total play time, or "Never played" at zero.
+fn played_label(secs: u64) -> String {
+    if secs == 0 {
+        "Never played".into()
+    } else if secs >= 3600 {
+        format!("Played {} h {} min", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("Played {} min", secs / 60)
+    } else {
+        "Played under a minute".into()
+    }
+}
+/// Card navigation wraps around: next past the last card goes to the
+/// first, previous before the first goes to the last.
+fn next_card(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    }
+}
 /// The "Checking files (done/total)" stage label.
 fn checking_label(done: usize, total: usize) -> String {
     format!("Checking files ({done}/{total})")
@@ -3971,6 +4082,24 @@ mod tests {
         assert!(!contains_ignore_case("1.2", "1.21"));
     }
 
+    #[test]
+    fn play_time_is_labelled() {
+        assert_eq!(played_label(0), "Never played");
+        assert_eq!(played_label(30), "Played under a minute");
+        assert_eq!(played_label(60), "Played 1 min");
+        assert_eq!(played_label(45 * 60), "Played 45 min");
+        assert_eq!(played_label(3 * 3600 + 12 * 60), "Played 3 h 12 min");
+        assert_eq!(played_label(3600), "Played 1 h 0 min");
+    }
+    #[test]
+    fn card_navigation_wraps_around() {
+        assert_eq!(next_card(0, 3, true), 1);
+        assert_eq!(next_card(2, 3, true), 0);
+        assert_eq!(next_card(0, 3, false), 2);
+        assert_eq!(next_card(1, 3, false), 0);
+        assert_eq!(next_card(0, 1, true), 0);
+        assert_eq!(next_card(0, 0, true), 0);
+    }
     #[test]
     fn play_button_shows_the_launch_stage() {
         assert_eq!(play_label(false, false, ""), "Let's play");
