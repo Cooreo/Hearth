@@ -893,6 +893,28 @@ impl Hearth {
         // vertically in its row, so a shorter card sits lower than its
         // neighbour. With Align::Min every card in a row shares the row's
         // top edge, whatever its height and however the row was reached.
+        if items.is_empty() {
+            ui.label(
+                RichText::new("You don't have any instances yet.")
+                    .color(MUTED)
+                    .size(14.),
+            );
+            ui.add_space(8.);
+            if action(
+                ui,
+                accent,
+                Tone::Primary,
+                Some(Icon::Plus),
+                "Create your first instance",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                self.open_new_instance(ctx);
+            }
+            ui.add_space(10.);
+        }
         let mut cards: Vec<egui::Response> = Vec::new();
         ui.with_layout(
             egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
@@ -2136,6 +2158,21 @@ impl Hearth {
                                             {
                                                 open_path(&log);
                                             }
+                                        }
+                                    }
+                                    if self.status_error {
+                                        if (Action {
+                                            tone: Tone::Quiet,
+                                            icon: Some(Icon::Copy),
+                                            label: "Copy error",
+                                            enabled: true,
+                                            hint: "",
+                                            min_size: Vec2::new(0., 26.),
+                                        })
+                                        .show(ui, accent)
+                                        .clicked()
+                                        {
+                                            ctx.copy_text(self.status.clone());
                                         }
                                     }
                                 }

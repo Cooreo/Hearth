@@ -160,13 +160,16 @@ impl Downloader {
                 Err(e) => last_error = Some(e),
             }
         }
-        if let Some(message) = checksum_error {
-            anyhow::bail!("{message}; giving up after {MAX_ATTEMPTS} attempts");
-        }
-        match last_error {
-            Some(e) => Err(e),
-            None => anyhow::bail!("Download failed after {MAX_ATTEMPTS} attempts"),
-        }
+        let reason = if let Some(message) = checksum_error {
+            anyhow::anyhow!("{message}; giving up after {MAX_ATTEMPTS} attempts")
+        } else if let Some(e) = last_error {
+            e
+        } else {
+            anyhow::anyhow!("Download failed after {MAX_ATTEMPTS} attempts")
+        };
+        // Name the file up front: the status line shows this error chain,
+        // so the user sees which download failed and why.
+        Err(reason).with_context(|| format!("Downloading {} failed", file_name(path)))
     }
     pub fn parallel(
         &self,
@@ -248,6 +251,11 @@ fn part_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".part");
     PathBuf::from(name)
+}
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 fn sha1_hex(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
@@ -576,10 +584,12 @@ mod tests {
                 &sha1_of(&good),
                 good.len() as u64,
             )
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
+        // The UI shows the full error chain, which names the file and why.
+        let error = format!("{error:#}");
         let expected_hash = sha1_of(&good);
         let actual_hash = sha1_of(&corrupt);
+        assert!(error.contains("jvm.cfg"), "{error}");
         assert!(error.contains(expected_hash.as_str()), "{error}");
         assert!(error.contains(actual_hash.as_str()), "{error}");
         assert!(error.contains("13 bytes"), "{error}");
