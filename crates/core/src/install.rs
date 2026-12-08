@@ -70,6 +70,7 @@ pub fn install(
         client.url.clone(),
         root.join("versions").join(&v.id).join("client.jar"),
         client.sha1.clone(),
+        client.size,
     ));
     let mut native_files = Vec::new();
     for lib in &v.libraries {
@@ -78,7 +79,12 @@ pub fn install(
         }
         if let Some(a) = library_artifact(lib)? {
             let p = a.path.context("Missing library path")?;
-            jobs.push((a.url, safe_join(&root.join("libraries"), &p)?, a.sha1));
+            jobs.push((
+                a.url,
+                safe_join(&root.join("libraries"), &p)?,
+                a.sha1,
+                a.size,
+            ));
         }
         if let (Some(n), Some(dl)) = (&lib.natives, &lib.downloads)
             && let Some(key) = n.get(os())
@@ -96,7 +102,7 @@ pub fn install(
                     &root.join("libraries"),
                     a.path.as_deref().context("Missing native path")?,
                 )?;
-                jobs.push((a.url.clone(), path.clone(), a.sha1.clone()));
+                jobs.push((a.url.clone(), path.clone(), a.sha1.clone(), a.size));
                 native_files.push(path);
             }
         }
@@ -104,7 +110,12 @@ pub fn install(
     if let Some(log) = v.logging.pointer("/client/file") {
         let a: Artifact = serde_json::from_value(log.clone())?;
         let id = a.id.context("Missing logging file id")?;
-        jobs.push((a.url, safe_join(&root.join("logging"), &id)?, a.sha1));
+        jobs.push((
+            a.url,
+            safe_join(&root.join("logging"), &id)?,
+            a.sha1,
+            a.size,
+        ));
     }
     d.parallel(&jobs, progress)?;
     let native_dir = root.join("versions").join(&v.id).join("natives");
@@ -116,7 +127,7 @@ pub fn install(
         let id = index.id.as_deref().context("Missing asset index id")?;
         safe_component(id)?;
         let path = root.join("assets/indexes").join(format!("{id}.json"));
-        d.get(&index.url, &path, &index.sha1)?;
+        d.get_with_size(&index.url, &path, &index.sha1, index.size)?;
         let assets: Value = read_json(&path)?;
         let objects = assets["objects"]
             .as_object()
@@ -135,6 +146,7 @@ pub fn install(
                 ),
                 root.join("assets/objects").join(&hash[..2]).join(hash),
                 hash.to_owned(),
+                object["size"].as_u64().unwrap_or(0),
             ));
         }
         d.parallel(&assets_jobs, progress)?;
@@ -213,7 +225,12 @@ pub fn java(
         .context("No official Java runtime for this platform; set a Java executable in Settings")?;
     let descriptor: Artifact = serde_json::from_value(item["manifest"].clone())?;
     let manifest_path = base.join("runtime-manifest.json");
-    d.get(&descriptor.url, &manifest_path, &descriptor.sha1)?;
+    d.get_with_size(
+        &descriptor.url,
+        &manifest_path,
+        &descriptor.sha1,
+        descriptor.size,
+    )?;
     let manifest: Value = read_json(&manifest_path)?;
     let files = manifest["files"]
         .as_object()
@@ -224,7 +241,7 @@ pub fn java(
         match file["type"].as_str() {
             Some("file") => {
                 let a: Artifact = serde_json::from_value(file["downloads"]["raw"].clone())?;
-                jobs.push((a.url, p, a.sha1));
+                jobs.push((a.url, p, a.sha1, a.size));
             }
             Some("directory") => std::fs::create_dir_all(p)?,
             Some("link") => {}

@@ -38,6 +38,9 @@ pub struct Instance {
     pub version: String,
     pub ram_mb: u32,
     pub jvm_args: Vec<String>,
+    /// Mod loader id. Older settings files have no loader; empty means vanilla.
+    #[serde(default)]
+    pub loader: String,
 }
 impl Default for Instance {
     fn default() -> Self {
@@ -47,6 +50,7 @@ impl Default for Instance {
             version: String::new(),
             ram_mb: 4096,
             jvm_args: Vec::new(),
+            loader: "vanilla".into(),
         }
     }
 }

@@ -33,6 +33,23 @@ const ACCENTS: [[u8; 3]; 4] = [
 const LOADING_VERSIONS: &str = "Loading the official version list…";
 const PICKER_OPEN: &str = "A file picker is already open";
 
+// Records layout rects for the headless layout tests. A no-op outside tests.
+#[cfg(test)]
+thread_local! {
+    static LAYOUT_PROBE: std::cell::RefCell<Vec<(&'static str, Rect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(not(test))]
+fn probe(_tag: &'static str, _rect: Rect) {}
+#[cfg(test)]
+fn probe(tag: &'static str, rect: Rect) {
+    LAYOUT_PROBE.with(|p| p.borrow_mut().push((tag, rect)));
+}
+#[cfg(test)]
+fn take_probe() -> Vec<(&'static str, Rect)> {
+    LAYOUT_PROBE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 const HOME: usize = 0;
 const VERSIONS: usize = 1;
 const ACCOUNTS: usize = 2;
@@ -97,6 +114,31 @@ enum InstanceAction {
     Clone,
     Export,
 }
+/// What the "New instance" dialog collects. Nothing is created until the
+/// user confirms; cancelling simply drops this.
+struct NewInstanceForm {
+    name: String,
+    version: String,
+    ram_mb: u32,
+    loader: String,
+    show_prerelease: bool,
+}
+impl NewInstanceForm {
+    fn can_create(&self) -> bool {
+        !self.version.is_empty() && !self.name.trim().is_empty()
+    }
+}
+/// What the "Change version" dialog collects for one existing instance.
+struct ChangeVersionForm {
+    instance_id: String,
+    version: String,
+    show_prerelease: bool,
+}
+impl ChangeVersionForm {
+    fn can_apply(&self) -> bool {
+        !self.version.is_empty()
+    }
+}
 pub struct Hearth {
     root: PathBuf,
     settings: Settings,
@@ -129,6 +171,8 @@ pub struct Hearth {
     checks: [Option<Result<String, String>>; 3],
     checking: [bool; 3],
     picking: bool,
+    new_instance: Option<NewInstanceForm>,
+    change_version: Option<ChangeVersionForm>,
 }
 fn send(tx: &mpsc::Sender<Message>, ctx: &egui::Context, m: Message) {
     let _ = tx.send(m);
@@ -203,6 +247,8 @@ impl Hearth {
             checks: Default::default(),
             checking: [false; 3],
             picking: false,
+            new_instance: None,
+            change_version: None,
         }
     }
     /// Turns interface animation and smooth scrolling on or off.
@@ -413,6 +459,79 @@ impl Hearth {
             },
             ctx,
         );
+    }
+    /// Opens the "New instance" dialog, defaulting to the latest stable
+    /// release once the version list is available.
+    fn open_new_instance(&mut self, ctx: &egui::Context) {
+        self.new_instance = Some(NewInstanceForm {
+            name: next_world_name(&self.settings.instances),
+            version: latest_stable(&self.manifest).unwrap_or_default(),
+            ram_mb: 4096,
+            loader: "vanilla".into(),
+            show_prerelease: false,
+        });
+        if self.manifest.versions.is_empty() && !self.loading {
+            self.load_manifest(ctx);
+        }
+    }
+    fn create_from_form(&mut self, form: &NewInstanceForm) {
+        let mut id = format!("world-{}", hearth_auth::now());
+        let base = id.clone();
+        let mut n = 2;
+        while self.settings.instances.iter().any(|i| i.id == id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        let name = form.name.trim().to_owned();
+        self.settings.instances.push(Instance {
+            id: id.clone(),
+            name: name.clone(),
+            version: form.version.clone(),
+            ram_mb: form.ram_mb.clamp(512, 32768),
+            loader: form.loader.clone(),
+            ..Instance::default()
+        });
+        self.settings.selected = id;
+        self.persist();
+        self.status_error = false;
+        self.status = format!("{name} is ready.");
+    }
+    /// Opens the "Change version" dialog for the selected instance, including
+    /// instances that have no version yet.
+    fn open_change_version(&mut self, ctx: &egui::Context) {
+        let Some(instance) = self.selected().cloned() else {
+            return;
+        };
+        let version = if instance.version.is_empty() {
+            latest_stable(&self.manifest).unwrap_or_default()
+        } else {
+            instance.version.clone()
+        };
+        self.change_version = Some(ChangeVersionForm {
+            instance_id: instance.id,
+            version,
+            show_prerelease: false,
+        });
+        if self.manifest.versions.is_empty() && !self.loading {
+            self.load_manifest(ctx);
+        }
+    }
+    fn apply_change_version(&mut self, form: &ChangeVersionForm) {
+        let mut chosen: Option<String> = None;
+        if let Some(i) = self
+            .settings
+            .instances
+            .iter_mut()
+            .find(|i| i.id == form.instance_id)
+        {
+            i.version = form.version.clone();
+            chosen = Some(i.name.clone());
+        }
+        if let Some(name) = chosen {
+            self.status_error = false;
+            self.status = format!("{name} now uses {}.", form.version);
+            self.persist();
+        }
     }
     /// Runs a Validate button's checks off the UI thread and reports the outcome inline.
     fn check(&mut self, what: Check, ctx: &egui::Context) {
@@ -699,7 +818,10 @@ impl Hearth {
                     .size(12.),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action(
+                // Keep the button inset from the right edge so it is never
+                // flush with (or clipped by) the scroll area's edge.
+                ui.add_space(12.);
+                let new_instance = action(
                     ui,
                     accent,
                     Tone::Primary,
@@ -707,41 +829,44 @@ impl Hearth {
                     "New instance",
                     true,
                     "",
-                )
-                .clicked()
-                {
-                    let n = self.settings.instances.len() + 1;
-                    let id = format!("world-{}", hearth_auth::now());
-                    self.settings.instances.push(Instance {
-                        id: id.clone(),
-                        name: format!("World {n}"),
-                        ..Instance::default()
-                    });
-                    self.settings.selected = id;
-                    self.persist();
-                    self.status_error = false;
-                    self.status = format!("World {n} is ready. Choose a version for it.");
+                );
+                probe("new_instance", new_instance.rect);
+                if new_instance.clicked() {
+                    self.open_new_instance(ctx);
                 }
             });
         });
         ui.add_space(10.);
         let items = self.settings.instances.clone();
-        ui.horizontal_wrapped(|ui| {
-            for i in &items {
-                let selected = i.id == self.settings.selected;
-                let detail = if i.version.is_empty() {
-                    "No version chosen".to_owned()
-                } else {
-                    format!("Vanilla · {} · {} GB RAM", i.version, i.ram_mb / 1024)
-                };
-                let response =
-                    egui::Frame::new()
+        // Top-aligned wrapping row: `horizontal_wrapped` centres each card
+        // vertically in its row, so a shorter card sits lower than its
+        // neighbour. With Align::Min every card in a row shares the row's
+        // top edge, whatever its height and however the row was reached.
+        ui.with_layout(
+            egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+            |ui| {
+                for i in &items {
+                    let selected = i.id == self.settings.selected;
+                    let detail = if i.version.is_empty() {
+                        "No version chosen".to_owned()
+                    } else {
+                        format!(
+                            "{} · {} · {} GB RAM",
+                            loader_label(&i.loader),
+                            i.version,
+                            i.ram_mb / 1024
+                        )
+                    };
+                    let response = egui::Frame::new()
                         .fill(if selected { SELECTED } else { PANEL })
                         .stroke(Stroke::new(1.0_f32, if selected { accent } else { LINE }))
                         .corner_radius(10)
                         .inner_margin(14.)
                         .show(ui, |ui| {
                             ui.set_width(232_f32.min(ui.available_width() - 28.));
+                            // Same minimum height for every card, so a row of
+                            // cards also lines up at the bottom.
+                            ui.set_min_height(48.);
                             ui.horizontal(|ui| {
                                 let (r, _) =
                                     ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
@@ -762,23 +887,24 @@ impl Hearth {
                         })
                         .response
                         .interact(egui::Sense::click());
-                if response.clicked() {
-                    self.settings.selected = i.id.clone();
-                    self.persist();
-                } else if response.hovered() && !selected {
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        10.,
-                        Stroke::new(1_f32, MUTED),
-                        egui::StrokeKind::Inside,
-                    );
+                    probe("card", response.rect);
+                    if response.clicked() {
+                        self.settings.selected = i.id.clone();
+                        self.persist();
+                    } else if response.hovered() && !selected {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            10.,
+                            Stroke::new(1_f32, MUTED),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
-            }
-        });
+            },
+        );
         ui.add_space(8.);
         let has = self.selected().is_some();
         let free = has && !self.busy && !self.game;
-        let version_set = self.selected().is_some_and(|i| !i.version.is_empty());
         let busy_hint = if self.busy || self.game {
             "Hearth is busy"
         } else {
@@ -790,17 +916,13 @@ impl Hearth {
                 accent,
                 Tone::Plain,
                 Some(Icon::Versions),
-                if version_set {
-                    "Change version"
-                } else {
-                    "Choose version"
-                },
+                "Change version",
                 has,
                 "Select an instance first",
             )
             .clicked()
             {
-                self.screen = VERSIONS;
+                self.open_change_version(ctx);
             }
             if action(
                 ui,
@@ -829,7 +951,8 @@ impl Hearth {
                 self.instance_action(InstanceAction::Export, ctx);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if action(
+                ui.add_space(12.);
+                let delete = action(
                     ui,
                     accent,
                     Tone::Danger,
@@ -837,9 +960,9 @@ impl Hearth {
                     "Delete",
                     free,
                     busy_hint,
-                )
-                .clicked()
-                {
+                );
+                probe("delete", delete.rect);
+                if delete.clicked() {
                     self.delete_candidate = self.selected().cloned();
                 }
             });
@@ -1821,15 +1944,17 @@ impl Hearth {
     fn launch_bar(&mut self, ctx: &egui::Context) {
         let accent = self.accent();
         let blocker = self.blocker();
+        // Side margins match the page margin (28) on both sides.
         egui::TopBottomPanel::bottom("launch_bar")
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
+                    .inner_margin(egui::Margin::symmetric(28, 12)),
             )
             .show(ctx, |ui| {
                 let (track, _) = ui
                     .allocate_exact_size(Vec2::new(ui.available_width(), 3.), egui::Sense::hover());
+                probe("play_track", track);
                 let p = ui.painter();
                 p.rect_filled(track, 1.5, LINE);
                 if self.busy {
@@ -1852,7 +1977,7 @@ impl Hearth {
                     } else {
                         blocker.map(|(reason, _)| reason).unwrap_or("")
                     };
-                    if (Action {
+                    let play = Action {
                         tone: Tone::Primary,
                         icon: Some(Icon::Play),
                         label: if self.game {
@@ -1865,10 +1990,10 @@ impl Hearth {
                         enabled: playable,
                         hint,
                         min_size: Vec2::new(168., 46.),
-                    })
-                    .show(ui, accent)
-                    .clicked()
-                    {
+                    }
+                    .show(ui, accent);
+                    probe("play", play.rect);
+                    if play.clicked() {
                         self.launch(ctx);
                     }
                     ui.add_space(14.);
@@ -1987,6 +2112,163 @@ impl Hearth {
             .stroke(Stroke::new(1_f32, LINE))
             .corner_radius(12)
             .inner_margin(22.);
+        if let Some(mut form) = self.new_instance.take() {
+            // Once the list arrives, default to the latest stable release.
+            if form.version.is_empty() {
+                if let Some(latest) = latest_stable(&self.manifest) {
+                    form.version = latest;
+                }
+            }
+            let mut confirm = false;
+            let mut cancel = false;
+            let mut retry = false;
+            let response = egui::Modal::new(egui::Id::new("new_instance"))
+                .frame(frame)
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading("New instance");
+                    ui.add_space(6.);
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut form.name);
+                    ui.add_space(8.);
+                    ui.label("Version");
+                    retry |= version_picker(
+                        ui,
+                        accent,
+                        &self.manifest,
+                        &self.installed,
+                        self.loading,
+                        &mut form.version,
+                        &mut form.show_prerelease,
+                    );
+                    ui.add_space(8.);
+                    ui.label("RAM");
+                    ui.add(
+                        egui::Slider::new(&mut form.ram_mb, 512..=32768)
+                            .text("MB of RAM")
+                            .step_by(512.),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} GB", form.ram_mb / 1024))
+                            .color(MUTED)
+                            .size(12.),
+                    );
+                    ui.add_space(8.);
+                    ui.label("Loader");
+                    egui::ComboBox::from_id_salt("new_instance_loader")
+                        .selected_text(loader_label(&form.loader))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut form.loader, "vanilla".to_owned(), "Vanilla");
+                        });
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Cancel", true, "").clicked() {
+                            cancel = true;
+                        }
+                        let hint = if form.version.is_empty() {
+                            "Choose a version first"
+                        } else if form.name.trim().is_empty() {
+                            "Give the instance a name"
+                        } else {
+                            ""
+                        };
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Primary,
+                            None,
+                            "Create",
+                            form.can_create(),
+                            hint,
+                        )
+                        .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                cancel = true;
+            }
+            if retry {
+                self.load_manifest(ctx);
+            }
+            if confirm {
+                self.create_from_form(&form);
+            } else if !cancel {
+                self.new_instance = Some(form);
+            }
+        }
+        if let Some(mut form) = self.change_version.take() {
+            if form.version.is_empty() {
+                if let Some(latest) = latest_stable(&self.manifest) {
+                    form.version = latest;
+                }
+            }
+            let instance_name = self
+                .settings
+                .instances
+                .iter()
+                .find(|i| i.id == form.instance_id)
+                .map(|i| i.name.clone())
+                .unwrap_or_default();
+            let title = if instance_name.is_empty() {
+                "Change version".to_owned()
+            } else {
+                format!("Change version for {instance_name}")
+            };
+            let mut confirm = false;
+            let mut cancel = false;
+            let mut retry = false;
+            let response = egui::Modal::new(egui::Id::new("change_version"))
+                .frame(frame)
+                .backdrop_color(Color32::from_black_alpha(150))
+                .show(ctx, |ui| {
+                    ui.set_max_width(440.);
+                    ui.heading(title);
+                    ui.add_space(6.);
+                    retry |= version_picker(
+                        ui,
+                        accent,
+                        &self.manifest,
+                        &self.installed,
+                        self.loading,
+                        &mut form.version,
+                        &mut form.show_prerelease,
+                    );
+                    ui.add_space(14.);
+                    ui.horizontal(|ui| {
+                        if action(ui, accent, Tone::Plain, None, "Cancel", true, "").clicked() {
+                            cancel = true;
+                        }
+                        if action(
+                            ui,
+                            accent,
+                            Tone::Primary,
+                            None,
+                            "Apply",
+                            form.can_apply(),
+                            "Choose a version first",
+                        )
+                        .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+                });
+            if response.should_close() {
+                cancel = true;
+            }
+            if retry {
+                self.load_manifest(ctx);
+            }
+            if confirm {
+                self.apply_change_version(&form);
+            } else if !cancel {
+                self.change_version = Some(form);
+            }
+        }
         if let Some(i) = self.delete_candidate.clone() {
             let mut confirm = false;
             let response = egui::Modal::new(egui::Id::new("delete_instance"))
@@ -2918,6 +3200,110 @@ fn kind_of(v: &VersionEntry) -> (&'static str, Color32) {
         _ => ("Other", MUTED),
     }
 }
+/// The newest stable release in the manifest (entries are newest-first).
+fn latest_stable(manifest: &Manifest) -> Option<String> {
+    manifest
+        .versions
+        .iter()
+        .find(|v| v.kind == "release")
+        .map(|v| v.id.clone())
+}
+/// Versions offered in the instance dialogs: stable releases only, unless
+/// the user asked to see snapshots and release candidates too.
+fn dialog_versions(manifest: &Manifest, show_prerelease: bool) -> Vec<&VersionEntry> {
+    manifest
+        .versions
+        .iter()
+        .filter(|v| show_prerelease || v.kind == "release")
+        .collect()
+}
+fn next_world_name(instances: &[Instance]) -> String {
+    let mut n = 1;
+    loop {
+        let name = format!("World {n}");
+        if !instances.iter().any(|i| i.name == name) {
+            return name;
+        }
+        n += 1;
+    }
+}
+fn loader_label(loader: &str) -> &str {
+    match loader {
+        "vanilla" | "" => "Vanilla",
+        other => other,
+    }
+}
+/// The version list shared by the "New instance" and "Change version"
+/// dialogs. Returns true when the user asked to retry a failed load.
+fn version_picker(
+    ui: &mut egui::Ui,
+    accent: Color32,
+    manifest: &Manifest,
+    installed: &HashSet<String>,
+    loading: bool,
+    version: &mut String,
+    show_prerelease: &mut bool,
+) -> bool {
+    let mut retry = false;
+    ui.checkbox(show_prerelease, "Show snapshots & release candidates");
+    ui.add_space(4.);
+    if manifest.versions.is_empty() {
+        if loading {
+            ui.label(RichText::new(LOADING_VERSIONS).color(MUTED));
+        } else {
+            ui.label(
+                RichText::new("The version list failed to load. Check your connection.").color(BAD),
+            );
+            ui.add_space(4.);
+            if action(
+                ui,
+                accent,
+                Tone::Plain,
+                Some(Icon::Reload),
+                "Retry",
+                true,
+                "",
+            )
+            .clicked()
+            {
+                retry = true;
+            }
+        }
+        return retry;
+    }
+    ui.label(
+        RichText::new(format!(
+            "Version: {}",
+            if version.is_empty() {
+                "none chosen"
+            } else {
+                version.as_str()
+            }
+        ))
+        .color(MUTED),
+    );
+    ui.add_space(4.);
+    egui::ScrollArea::vertical()
+        .max_height(180.)
+        .show(ui, |ui| {
+            for entry in dialog_versions(manifest, *show_prerelease) {
+                let selected = entry.id == *version;
+                if version_row(
+                    ui,
+                    accent,
+                    entry,
+                    selected,
+                    installed.contains(&entry.id),
+                    true,
+                )
+                .clicked()
+                {
+                    *version = entry.id.clone();
+                }
+            }
+        });
+    retry
+}
 fn version_row(
     ui: &mut egui::Ui,
     accent: Color32,
@@ -3641,6 +4027,232 @@ mod tests {
         assert!(style.scroll_animation.points_per_second.is_infinite());
         assert_eq!(style.scroll_animation.duration.min, 0.);
         assert_eq!(style.scroll_animation.duration.max, 0.);
+    }
+
+    #[test]
+    fn latest_stable_is_the_newest_release() {
+        let manifest = Manifest {
+            versions: vec![
+                entry("26w01a", "snapshot"),
+                entry("1.21.5-rc1", "snapshot"),
+                entry("1.21.4", "release"),
+                entry("1.20.1", "release"),
+            ],
+        };
+        assert_eq!(latest_stable(&manifest).as_deref(), Some("1.21.4"));
+        assert_eq!(latest_stable(&Manifest::default()), None);
+    }
+
+    #[test]
+    fn dialog_versions_hide_prereleases_behind_the_toggle() {
+        let manifest = Manifest {
+            versions: vec![
+                entry("26w01a", "snapshot"),
+                entry("1.21.5-rc1", "release_candidate"),
+                entry("1.21.4", "release"),
+                entry("b1.7.3", "old_beta"),
+            ],
+        };
+        let stable: Vec<&str> = dialog_versions(&manifest, false)
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(stable, ["1.21.4"]);
+        let all: Vec<&str> = dialog_versions(&manifest, true)
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(all, ["26w01a", "1.21.5-rc1", "1.21.4", "b1.7.3"]);
+    }
+
+    #[test]
+    fn new_instance_form_defaults_and_gates_create() {
+        let mut h = app("new-instance-form");
+        h.settings.instances = vec![
+            Instance {
+                id: "a".into(),
+                name: "World 1".into(),
+                ..Instance::default()
+            },
+            Instance {
+                id: "b".into(),
+                name: "World 3".into(),
+                ..Instance::default()
+            },
+        ];
+        h.manifest.versions = vec![entry("26w01a", "snapshot"), entry("1.21.4", "release")];
+        h.open_new_instance(&egui::Context::default());
+        let form = h.new_instance.as_ref().unwrap();
+        assert_eq!(form.name, "World 2");
+        assert_eq!(form.version, "1.21.4");
+        assert_eq!(form.loader, "vanilla");
+        assert!(form.can_create());
+        // Nothing exists until the dialog is confirmed.
+        assert_eq!(h.settings.instances.len(), 2);
+        let mut form = h.new_instance.take().unwrap();
+        form.version.clear();
+        assert!(!form.can_create());
+    }
+
+    #[test]
+    fn creating_an_instance_uses_the_form() {
+        let mut h = app("create-instance");
+        h.settings.instances.clear();
+        h.settings.selected.clear();
+        let form = NewInstanceForm {
+            name: "  Cherry grove  ".into(),
+            version: "1.21.4".into(),
+            ram_mb: 8192,
+            loader: "vanilla".into(),
+            show_prerelease: false,
+        };
+        h.create_from_form(&form);
+        assert_eq!(h.settings.instances.len(), 1);
+        let created = &h.settings.instances[0];
+        assert_eq!(created.name, "Cherry grove");
+        assert_eq!(created.version, "1.21.4");
+        assert_eq!(created.ram_mb, 8192);
+        assert_eq!(created.loader, "vanilla");
+        assert_eq!(h.settings.selected, created.id);
+    }
+
+    #[test]
+    fn change_version_fixes_an_instance_without_a_version() {
+        let mut h = app("change-version");
+        h.settings.instances = vec![Instance {
+            id: "world-2".into(),
+            name: "World 2".into(),
+            ..Instance::default()
+        }];
+        h.settings.selected = "world-2".into();
+        assert!(h.settings.instances[0].version.is_empty());
+        h.manifest.versions = vec![entry("1.21.4", "release")];
+        h.open_change_version(&egui::Context::default());
+        let form = h.change_version.as_ref().unwrap();
+        assert_eq!(form.instance_id, "world-2");
+        assert_eq!(form.version, "1.21.4");
+        assert!(form.can_apply());
+        let form = h.change_version.take().unwrap();
+        h.apply_change_version(&form);
+        assert_eq!(h.settings.instances[0].version, "1.21.4");
+    }
+
+    #[test]
+    fn loader_labels() {
+        assert_eq!(loader_label("vanilla"), "Vanilla");
+        assert_eq!(loader_label(""), "Vanilla");
+        assert_eq!(next_world_name(&[]), "World 1");
+    }
+
+    fn layout_app(name: &str) -> (Hearth, egui::Context) {
+        let root = std::env::temp_dir().join(format!("hearth-tests-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let mut h = Hearth::new_in(ctx.clone(), root, Instant::now(), false);
+        h.settings.instances = vec![
+            Instance {
+                id: "a".into(),
+                name: "World 1".into(),
+                version: "1.21.4".into(),
+                ..Instance::default()
+            },
+            Instance {
+                id: "world-2".into(),
+                name: "World 2".into(),
+                ..Instance::default()
+            },
+        ];
+        h.settings.selected = "a".into();
+        h.manifest.versions = vec![entry("1.21.4", "release")];
+        (h, ctx)
+    }
+
+    /// Runs several frames (so scroll-bar and widget animations settle) and
+    /// returns the layout probes recorded on the last frame.
+    fn run_ui(
+        h: &mut Hearth,
+        ctx: &egui::Context,
+        width: f32,
+        height: f32,
+        ppp: f32,
+    ) -> Vec<(&'static str, Rect)> {
+        let mut last = Vec::new();
+        for frame in 0..6 {
+            let mut viewports = egui::ViewportIdMap::default();
+            let _ = viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(ppp),
+                    ..Default::default()
+                },
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                viewports,
+                time: Some(frame as f64 * 0.1),
+                predicted_dt: 0.1,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| h.ui(ctx));
+            last = take_probe();
+        }
+        last
+    }
+
+    #[test]
+    fn home_layout_is_aligned_at_common_sizes() {
+        for (width, height, ppp) in [(1100., 760., 1.), (850., 620., 1.), (1100., 760., 2.)] {
+            let (mut h, ctx) = layout_app("layout");
+            let rects = run_ui(&mut h, &ctx, width, height, ppp);
+            let get = |tag: &str| -> Vec<Rect> {
+                rects
+                    .iter()
+                    .filter(|(t, _)| *t == tag)
+                    .map(|(_, r)| *r)
+                    .collect()
+            };
+            let cards = get("card");
+            assert_eq!(cards.len(), 2, "{width}x{height}@{ppp}: {rects:?}");
+            // Cards in a row share the same top edge.
+            assert!(
+                (cards[0].top() - cards[1].top()).abs() < 0.6,
+                "{width}x{height}@{ppp}: card tops {} vs {}",
+                cards[0].top(),
+                cards[1].top()
+            );
+            for tag in ["new_instance", "delete"] {
+                let found = get(tag);
+                assert_eq!(found.len(), 1, "{tag} at {width}x{height}@{ppp}: {rects:?}");
+                let r = found[0];
+                assert!(
+                    r.min.x >= 0. && r.max.x <= width + 0.6,
+                    "{tag} {r:?} escapes the {width}x{height}@{ppp} window"
+                );
+                assert!(
+                    r.max.y <= height + 0.6,
+                    "{tag} {r:?} escapes the {width}x{height}@{ppp} window"
+                );
+            }
+            let track = get("play_track");
+            let play = get("play");
+            assert_eq!(track.len(), 1, "{width}x{height}@{ppp}: {rects:?}");
+            assert_eq!(play.len(), 1, "{width}x{height}@{ppp}: {rects:?}");
+            // Equal left and right padding in the play bar, with the button
+            // flush with the track's right edge.
+            let left_pad = track[0].min.x;
+            let right_pad = width - track[0].max.x;
+            assert!(
+                (left_pad - right_pad).abs() < 0.6,
+                "{width}x{height}@{ppp}: play-bar padding {left_pad} vs {right_pad}"
+            );
+            assert!(
+                (play[0].max.x - track[0].max.x).abs() < 0.6,
+                "{width}x{height}@{ppp}: play right edge {} vs track {}",
+                play[0].max.x,
+                track[0].max.x
+            );
+        }
     }
 
     #[test]
